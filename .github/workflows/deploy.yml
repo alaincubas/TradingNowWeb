@@ -1,20 +1,14 @@
 name: Deploy TradingNowWeb to GitHub Pages
 
-Ejecuta el despliegue automáticamente al hacer push a la rama principal
-
 on:
 push:
 branches:
 - main
 
-Permisos necesarios para publicar el artefacto en GitHub Pages
-
 permissions:
 contents: read
 pages: write
 id-token: write
-
-Evita que despliegues simultáneos pisen el entorno de GitHub Pages
 
 concurrency:
 group: "pages"
