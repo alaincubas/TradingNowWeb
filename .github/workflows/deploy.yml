@@ -1,14 +1,20 @@
-name: Deploy tradingnowweb to GitHub Pages
+name: Deploy TradingNowWeb to GitHub Pages
+
+Ejecuta el despliegue automáticamente al hacer push a la rama principal
 
 on:
 push:
 branches:
 - main
 
+Permisos necesarios para publicar el artefacto en GitHub Pages
+
 permissions:
 contents: read
 pages: write
 id-token: write
+
+Evita que despliegues simultáneos pisen el entorno de GitHub Pages
 
 concurrency:
 group: "pages"
@@ -37,7 +43,7 @@ uses: actions/checkout@v4
     run: npm run build
 
   - name: Upload artifact
-    uses: actions/upload-pages-artifact@v3
+    uses: actions/upload-pages-artifact@v4
     with:
       path: frontend/dist
 
@@ -51,4 +57,4 @@ needs: build
 steps:
 - name: Deploy to GitHub Pages
 id: deployment
-uses: actions/deploy-pages@v4
+uses: actions/deploy-pages@v5
