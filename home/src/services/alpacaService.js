@@ -580,3 +580,221 @@ export async function getSingleSymbolIntradayBars({ apiKey, apiSecret }, symbol,
     volume: Number(b.v || 0),
   }));
 }
+
+
+const FINNHUB_KEY_STORAGE = 'tradernow_finnhub_api_key';
+const NEWS_SOURCES_STORAGE = 'tradernow_news_sources';
+
+export const DEFAULT_NEWS_SOURCES = {
+  enabled: true,
+  useAlpaca: true,
+  useYahooRss: true,
+  useFinnhub: true,
+};
+
+export function saveFinnhubApiKey(apiKey) {
+  const clean = (apiKey || '').trim();
+  localStorage.setItem(FINNHUB_KEY_STORAGE, clean);
+  return clean;
+}
+
+export function loadFinnhubApiKey() {
+  return localStorage.getItem(FINNHUB_KEY_STORAGE) || '';
+}
+
+export function saveNewsSourcesConfig(cfg) {
+  const clean = {
+    enabled: cfg?.enabled !== false,
+    useAlpaca: cfg?.useAlpaca !== false,
+    useYahooRss: cfg?.useYahooRss !== false,
+    useFinnhub: cfg?.useFinnhub !== false,
+  };
+  localStorage.setItem(NEWS_SOURCES_STORAGE, JSON.stringify(clean));
+  return clean;
+}
+
+export function loadNewsSourcesConfig() {
+  const raw = localStorage.getItem(NEWS_SOURCES_STORAGE);
+  if (!raw) return { ...DEFAULT_NEWS_SOURCES };
+  try {
+    return { ...DEFAULT_NEWS_SOURCES, ...JSON.parse(raw) };
+  } catch {
+    return { ...DEFAULT_NEWS_SOURCES };
+  }
+}
+
+function formatEtTime(dateInput) {
+  const d = new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '--:--';
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
+}
+
+async function fetchAlpacaSingleTickerNews(creds, ticker) {
+  if (!creds?.apiKey || !creds?.apiSecret) return [];
+  const startIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  const url = `https://data.alpaca.markets/v1beta1/news?symbols=${encodeURIComponent(ticker)}&start=${encodeURIComponent(startIso)}&limit=15&sort=desc`;
+
+  const res = await fetch(url, { headers: buildHeaders(creds.apiKey, creds.apiSecret) });
+  if (!res.ok) return [];
+
+  const data = await res.json();
+  const articles = Array.isArray(data?.news) ? data.news : [];
+
+  return articles
+    .filter((item) => {
+      const syms = Array.isArray(item.symbols) ? item.symbols.map((s) => s.toUpperCase()) : [];
+      return syms.includes(ticker);
+    })
+    .map((item) => {
+      const headline = (item.headline || '').trim();
+      const { bias, barColor } = classifyNewsSentiment(headline, item.summary || '');
+      const ts = item.created_at ? new Date(item.created_at).getTime() : 0;
+      return {
+        id: `alpaca-${item.id || headline}`,
+        ticker,
+        barColor,
+        headline,
+        time: formatEtTime(item.created_at),
+        timestamp: ts,
+        bias,
+        url: item.url || '',
+        source: item.source ? String(item.source).toUpperCase() : 'Benzinga',
+      };
+    });
+}
+
+async function fetchYahooRssTickerNews(ticker) {
+  const rssUrl = `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(ticker)}&region=US&lang=en-US`;
+  const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
+
+  const res = await fetch(apiUrl);
+  if (!res.ok) return [];
+
+  const data = await res.json();
+  const items = Array.isArray(data?.items) ? data.items : [];
+
+  return items.map((item, idx) => {
+    const headline = (item.title || '').trim();
+    const { bias, barColor } = classifyNewsSentiment(headline, item.description || '');
+    const isoDate = item.pubDate ? item.pubDate.replace(' ', 'T') + 'Z' : '';
+    const ts = isoDate ? new Date(isoDate).getTime() : 0;
+    return {
+      id: `yahoo-${ticker}-${idx}-${ts}`,
+      ticker,
+      barColor,
+      headline,
+      time: formatEtTime(isoDate),
+      timestamp: Number.isFinite(ts) ? ts : 0,
+      bias,
+      url: item.link || '',
+      source: 'Yahoo Finance',
+    };
+  });
+}
+
+async function fetchFinnhubTickerNews(finnhubApiKey, ticker) {
+  const key = (finnhubApiKey || '').trim();
+  if (!key) return [];
+
+  const now = new Date();
+  const from = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+  const toStr = now.toISOString().slice(0, 10);
+  const fromStr = from.toISOString().slice(0, 10);
+
+  const url = `https://finnhub.io/api/v1/company-news?symbol=${encodeURIComponent(ticker)}&from=${fromStr}&to=${toStr}&token=${encodeURIComponent(key)}`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+
+  const items = await res.json();
+  if (!Array.isArray(items)) return [];
+
+  return items.slice(0, 15).map((item, idx) => {
+    const headline = (item.headline || '').trim();
+    const { bias, barColor } = classifyNewsSentiment(headline, item.summary || '');
+    const ts = item.datetime ? Number(item.datetime) * 1000 : 0;
+    return {
+      id: `finnhub-${item.id || idx}-${ts}`,
+      ticker,
+      barColor,
+      headline,
+      time: formatEtTime(ts),
+      timestamp: ts,
+      bias,
+      url: item.url || '',
+      source: item.source || 'Finnhub',
+    };
+  });
+}
+
+export async function getMultiSourceTickerNews(
+  { alpacaCreds, finnhubApiKey, sourcesConfig },
+  ticker
+) {
+  const cleanTicker = String(ticker || '').trim().toUpperCase();
+  if (!cleanTicker) return [];
+
+  const cfg = { ...DEFAULT_NEWS_SOURCES, ...sourcesConfig };
+  if (cfg.enabled === false) return [];
+  const tasks = [];
+
+  if (cfg.useAlpaca && alpacaCreds?.apiKey && alpacaCreds?.apiSecret) {
+    tasks.push(fetchAlpacaSingleTickerNews(alpacaCreds, cleanTicker));
+  }
+  if (cfg.useYahooRss) {
+    tasks.push(fetchYahooRssTickerNews(cleanTicker));
+  }
+  if (cfg.useFinnhub && finnhubApiKey) {
+    tasks.push(fetchFinnhubTickerNews(finnhubApiKey, cleanTicker));
+  }
+
+  if (tasks.length === 0) return [];
+
+  const settled = await Promise.allSettled(tasks);
+  const combined = [];
+  for (const res of settled) {
+    if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+      combined.push(...res.value);
+    }
+  }
+
+  // Ordenar de más reciente a más antigua y deduplicar titulares similares
+  combined.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+  const seen = new Set();
+  const unique = [];
+  for (const item of combined) {
+    if (!item.headline) continue;
+    const normKey = item.headline.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 55);
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+    unique.push(item);
+    if (unique.length >= 15) break;
+  }
+
+  return unique;
+}
+
+
+export async function validateFinnhubApiKey(apiKey) {
+  const key = (apiKey || '').trim();
+  if (!key) return { ok: false, message: 'Sin clave' };
+  try {
+    const url = `https://finnhub.io/api/v1/quote?symbol=AAPL&token=${encodeURIComponent(key)}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      return { ok: false, message: `Error Finnhub (${res.status})` };
+    }
+    const data = await res.json();
+    if (data?.error) {
+      return { ok: false, message: data.error };
+    }
+    return { ok: true, message: 'Conectada' };
+  } catch {
+    return { ok: false, message: 'Error de red' };
+  }
+}

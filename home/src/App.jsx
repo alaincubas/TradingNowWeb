@@ -12,6 +12,8 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Eye,
+  EyeOff,
   Globe,
   Info,
   Landmark,
@@ -33,6 +35,12 @@ import {
 import {
   evaluateSignalCriteria,
   getAlpacaAccount,
+  getMultiSourceTickerNews,
+  loadFinnhubApiKey,
+  saveFinnhubApiKey,
+  validateFinnhubApiKey,
+  loadNewsSourcesConfig,
+  saveNewsSourcesConfig,
   getAlpacaIntradayBars,
   getAlpacaSnapshots,
   getEasternTimeInfo,
@@ -633,6 +641,8 @@ export default function App() {
   const [isSyncingAlpaca, setIsSyncingAlpaca] = useState(false);
   const [alpacaApiKey, setAlpacaApiKey] = useState('');
   const [alpacaApiSecret, setAlpacaApiSecret] = useState('');
+  const [showAlpacaKey, setShowAlpacaKey] = useState(false);
+  const [showAlpacaSecret, setShowAlpacaSecret] = useState(false);
   const [alpacaEnv, setAlpacaEnv] = useState('Paper');
 
   const initialScannerCfg = loadScannerConfig();
@@ -836,6 +846,10 @@ export default function App() {
       setAlpacaEnv(saved.environment || 'Paper');
       syncWithAlpaca(saved);
     }
+    const savedFh = loadFinnhubApiKey();
+    if (savedFh) {
+      validateFinnhubApiKey(savedFh).then((res) => setIsFinnhubConnected(res.ok));
+    }
   }, []);
 
   // Programador automático:
@@ -897,6 +911,14 @@ export default function App() {
   const handleSaveAndConnectAlpaca = async () => {
     setSettingsOpen(false);
     const savedCfg = saveScannerConfig(buildCurrentConfig());
+    const cleanFhKey = saveFinnhubApiKey(finnhubApiKey);
+    saveNewsSourcesConfig(newsSources);
+    if (cleanFhKey) {
+      const fhCheck = await validateFinnhubApiKey(cleanFhKey);
+      setIsFinnhubConnected(fhCheck.ok);
+    } else {
+      setIsFinnhubConnected(false);
+    }
     setIsScannerFrozen(false);
     setFrozenTickers([]);
 
@@ -930,6 +952,50 @@ export default function App() {
     () => signals.find((s) => s.ticker === selectedTicker) || signals[0],
     [selectedTicker, signals]
   );
+
+  const [finnhubApiKey, setFinnhubApiKey] = useState(() => loadFinnhubApiKey());
+  const [showFinnhubKey, setShowFinnhubKey] = useState(false);
+  const [isFinnhubConnected, setIsFinnhubConnected] = useState(() => Boolean(loadFinnhubApiKey()));
+  const [newsSources, setNewsSources] = useState(() => loadNewsSourcesConfig());
+  const [activeNews, setActiveNews] = useState([]);
+  const [isLoadingNews, setIsLoadingNews] = useState(false);
+
+  const activeNewsTicker = selectedSignal?.ticker || selectedTicker;
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadSelectedCardNews() {
+      if (!activeNewsTicker) {
+        setActiveNews([]);
+        return;
+      }
+
+      setIsLoadingNews(true);
+      try {
+        const creds = loadAlpacaCredentials();
+        const items = await getMultiSourceTickerNews(
+          {
+            alpacaCreds: creds,
+            finnhubApiKey,
+            sourcesConfig: newsSources,
+          },
+          activeNewsTicker
+        );
+        if (!cancelled) {
+          setActiveNews(items);
+        }
+      } catch {
+        if (!cancelled) setActiveNews([]);
+      } finally {
+        if (!cancelled) setIsLoadingNews(false);
+      }
+    }
+
+    loadSelectedCardNews();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNewsTicker, isAlpacaConnected, finnhubApiKey, newsSources]);
 
   const [realChartCandles, setRealChartCandles] = useState([]);
 
@@ -1242,65 +1308,122 @@ export default function App() {
 
               {/* L01: Noticias de señales activas */}
               <section className={`rounded-xl border p-3 ${cardCls}`}>
-                <button
-                  type="button"
-                  onClick={() => setOpenL01((v) => !v)}
-                  className="w-full flex items-center justify-between text-left cursor-pointer"
-                >
-                  <span className="text-[13px] font-bold flex items-center gap-2">
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setOpenL01((v) => !v)}
+                    className="flex items-center gap-2 text-left cursor-pointer"
+                  >
                     <Newspaper className="w-4 h-4 shrink-0" />
-                    Noticias de señales activas
-                  </span>
-                  {openL01 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-                </button>
+                    <span className="text-[13px] font-bold">
+                      Noticias · {activeNewsTicker}
+                    </span>
+                  </button>
+
+                  <div className="flex items-center gap-1.5">
+                    <span className={`text-[11px] font-semibold tabular-nums ${mutedText}`}>
+                      {activeNews.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setOpenL01((v) => !v)}
+                      className="cursor-pointer"
+                    >
+                      {openL01 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
 
                 {openL01 && (
-                  <div className="mt-2.5 space-y-2.5">
-                    {ACTIVE_NEWS.map((item) => (
+                  <div className="mt-2.5">
+                    {isLoadingNews && activeNews.length === 0 ? (
                       <div
-                        key={item.id}
-                        onClick={() => {
-                          if (signals.some((s) => s.ticker === item.ticker)) {
-                            setSelectedTicker(item.ticker);
-                          }
-                        }}
-                        className="flex items-stretch gap-2 cursor-pointer group"
+                        className={`rounded-lg border border-dashed py-4 px-2 text-center text-[11.5px] ${dividerCls} ${mutedText}`}
                       >
-                        <div
-                          className={`w-1 rounded-full shrink-0 ${
-                            item.barColor === 'green' ? 'bg-[#16A34A]' : 'bg-[#DC2626]'
-                          }`}
-                        />
-                        <div className="flex-1 min-w-0 flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2 min-w-0">
-                            <span className="font-extrabold text-xs shrink-0 w-10 pt-0.5">
-                              {item.ticker}
-                            </span>
-                            <p
-                              className={`text-[11.5px] leading-snug ${
-                                isDark ? 'text-slate-300' : 'text-[#1E293B]'
-                              }`}
-                            >
-                              {item.headline}
-                            </p>
-                          </div>
-                          <div className="shrink-0 flex flex-col items-end gap-1">
-                            <span className={`text-[11px] font-medium tabular-nums ${mutedText}`}>
-                              {item.time}
-                            </span>
-                            <span
-                              className={`text-[10.5px] font-bold px-2 py-0.5 rounded-full leading-none ${
-                                item.bias === 'Alcista'
-                                  ? 'bg-[#16A34A] text-white'
-                                  : 'bg-[#FACC15] text-[#0F172A]'
-                              }`}
-                            >
-                              {item.bias}
-                            </span>
-                          </div>
-                        </div>
+                        Buscando noticias de {activeNewsTicker}...
                       </div>
-                    ))}
+                    ) : activeNews.length === 0 ? (
+                      <div
+                        className={`rounded-lg border border-dashed py-4 px-2 text-center text-[11.5px] ${dividerCls} ${mutedText}`}
+                      >
+                        Sin noticias recientes para {activeNewsTicker}.
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 max-h-60 overflow-y-auto pr-0.5">
+                        {activeNews.map((item) => (
+                          <div
+                            key={item.id}
+                            className="flex items-stretch gap-2 group"
+                          >
+                            <div
+                              className={`w-1 rounded-full shrink-0 ${
+                                item.barColor === 'green'
+                                  ? 'bg-[#16A34A]'
+                                  : item.barColor === 'red'
+                                  ? 'bg-[#DC2626]'
+                                  : 'bg-[#EAB308]'
+                              }`}
+                            />
+                            <div className="flex-1 min-w-0 flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 mb-0.5">
+                                  <span className="font-extrabold text-xs">
+                                    {item.ticker}
+                                  </span>
+                                  {item.source && (
+                                    <span
+                                      className={`text-[9.5px] font-semibold px-1.5 py-0.2 rounded ${
+                                        isDark
+                                          ? 'bg-slate-800 text-slate-300'
+                                          : 'bg-slate-100 text-slate-600'
+                                      }`}
+                                    >
+                                      {item.source}
+                                    </span>
+                                  )}
+                                </div>
+                                <p
+                                  className={`text-[11.5px] leading-snug ${
+                                    isDark ? 'text-slate-300' : 'text-[#1E293B]'
+                                  }`}
+                                >
+                                  {item.headline}
+                                </p>
+                              </div>
+                              <div className="shrink-0 flex flex-col items-end gap-1">
+                                <div className="flex items-center gap-1">
+                                  <span className={`text-[11px] font-medium tabular-nums ${mutedText}`}>
+                                    {item.time}
+                                  </span>
+                                  {item.url && (
+                                    <a
+                                      href={item.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      title="Abrir noticia completa"
+                                      className={`${mutedText} hover:text-[#1D63ED]`}
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                </div>
+                                <span
+                                  className={`text-[10.5px] font-bold px-2 py-0.5 rounded-full leading-none ${
+                                    item.bias === 'Alcista'
+                                      ? 'bg-[#16A34A] text-white'
+                                      : item.bias === 'Bajista'
+                                      ? 'bg-[#DC2626] text-white'
+                                      : 'bg-[#FACC15] text-[#0F172A]'
+                                  }`}
+                                >
+                                  {item.bias}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </section>
@@ -2140,34 +2263,54 @@ export default function App() {
                         <label className={`block text-[11px] font-bold mb-1 ${mutedText}`}>
                           Alpaca API Key ID
                         </label>
-                        <input
-                          type="text"
-                          value={alpacaApiKey}
-                          onChange={(e) => setAlpacaApiKey(e.target.value)}
-                          placeholder="PK..."
-                          className={`w-full p-2 rounded-lg border text-xs focus:outline-none focus:ring-1 focus:ring-[#1D63ED] ${
-                            isDark
-                              ? 'bg-slate-950 border-slate-700 text-white'
-                              : 'bg-white border-[#DCE3EC] text-[#0F172A]'
-                          }`}
-                        />
+                        <div className="relative">
+                          <input
+                            type={showAlpacaKey ? 'text' : 'password'}
+                            value={alpacaApiKey}
+                            onChange={(e) => setAlpacaApiKey(e.target.value)}
+                            placeholder="PK..."
+                            className={`w-full p-2 pr-9 rounded-lg border text-xs focus:outline-none focus:ring-1 focus:ring-[#1D63ED] ${
+                              isDark
+                                ? 'bg-slate-950 border-slate-700 text-white'
+                                : 'bg-white border-[#DCE3EC] text-[#0F172A]'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowAlpacaKey((v) => !v)}
+                            title={showAlpacaKey ? 'Ocultar API Key ID' : 'Mostrar API Key ID'}
+                            className={`absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer ${mutedText} hover:text-[#1D63ED]`}
+                          >
+                            {showAlpacaKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
                       </div>
 
                       <div>
                         <label className={`block text-[11px] font-bold mb-1 ${mutedText}`}>
                           Alpaca Secret Key
                         </label>
-                        <input
-                          type="password"
-                          value={alpacaApiSecret}
-                          onChange={(e) => setAlpacaApiSecret(e.target.value)}
-                          placeholder="••••••••••••"
-                          className={`w-full p-2 rounded-lg border text-xs focus:outline-none focus:ring-1 focus:ring-[#1D63ED] ${
-                            isDark
-                              ? 'bg-slate-950 border-slate-700 text-white'
-                              : 'bg-white border-[#DCE3EC] text-[#0F172A]'
-                          }`}
-                        />
+                        <div className="relative">
+                          <input
+                            type={showAlpacaSecret ? 'text' : 'password'}
+                            value={alpacaApiSecret}
+                            onChange={(e) => setAlpacaApiSecret(e.target.value)}
+                            placeholder="••••••••••••••••••••"
+                            className={`w-full p-2 pr-9 rounded-lg border text-xs focus:outline-none focus:ring-1 focus:ring-[#1D63ED] ${
+                              isDark
+                                ? 'bg-slate-950 border-slate-700 text-white'
+                                : 'bg-white border-[#DCE3EC] text-[#0F172A]'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowAlpacaSecret((v) => !v)}
+                            title={showAlpacaSecret ? 'Ocultar Secret Key' : 'Mostrar Secret Key'}
+                            className={`absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer ${mutedText} hover:text-[#1D63ED]`}
+                          >
+                            {showAlpacaSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-2 gap-2">
@@ -2205,6 +2348,108 @@ export default function App() {
                             <option value="iex">IEX (Gratuito)</option>
                             <option value="sip">SIP (Suscripción)</option>
                           </select>
+                        </div>
+                      </div>
+                    </div>
+                    <div
+                      className={`p-3 rounded-xl border space-y-2.5 ${
+                        isDark ? 'bg-slate-900/70 border-slate-800' : 'bg-[#F8FAFC] border-[#DCE3EC]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <label className="flex items-center gap-2 font-bold cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={newsSources.enabled !== false}
+                            onChange={(e) =>
+                              setNewsSources((prev) => ({ ...prev, enabled: e.target.checked }))
+                            }
+                            className="w-4 h-4 accent-[#1D63ED] cursor-pointer"
+                          />
+                          <span>Fuentes de Noticias (por ficha seleccionada)</span>
+                        </label>
+                        {finnhubApiKey.trim() && (
+                          <span
+                            className={`text-[11px] font-bold ${
+                              !newsSources.useFinnhub
+                                ? mutedText
+                                : isFinnhubConnected
+                                ? 'text-[#16A34A]'
+                                : 'text-[#DC2626]'
+                            }`}
+                          >
+                            {!newsSources.useFinnhub
+                              ? 'Finnhub Desconectada'
+                              : isFinnhubConnected
+                              ? 'Finnhub Conectada'
+                              : 'Finnhub Inválida'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className={`space-y-1.5 text-[11px] ${newsSources.enabled === false ? 'opacity-50 pointer-events-none' : ''}`}>
+                        <label className="flex items-center justify-between cursor-pointer">
+                          <span>Alpaca Markets (Benzinga)</span>
+                          <input
+                            type="checkbox"
+                            checked={newsSources.useAlpaca}
+                            onChange={(e) =>
+                              setNewsSources((prev) => ({ ...prev, useAlpaca: e.target.checked }))
+                            }
+                            className="w-4 h-4 accent-[#1D63ED] cursor-pointer"
+                          />
+                        </label>
+
+                        <label className="flex items-center justify-between cursor-pointer">
+                          <span>Yahoo Finance (RSS · Sin API Key)</span>
+                          <input
+                            type="checkbox"
+                            checked={newsSources.useYahooRss}
+                            onChange={(e) =>
+                              setNewsSources((prev) => ({ ...prev, useYahooRss: e.target.checked }))
+                            }
+                            className="w-4 h-4 accent-[#1D63ED] cursor-pointer"
+                          />
+                        </label>
+
+                        <label className="flex items-center justify-between cursor-pointer">
+                          <span>Finnhub (Reuters, MarketWatch, Seeking Alpha)</span>
+                          <input
+                            type="checkbox"
+                            checked={newsSources.useFinnhub}
+                            onChange={(e) =>
+                              setNewsSources((prev) => ({ ...prev, useFinnhub: e.target.checked }))
+                            }
+                            className="w-4 h-4 accent-[#1D63ED] cursor-pointer"
+                          />
+                        </label>
+                      </div>
+
+                      <div>
+                        <label className={`block text-[11px] font-bold mb-1 ${mutedText}`}>
+                          Finnhub API Key (Gratuita · Opcional)
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showFinnhubKey ? 'text' : 'password'}
+                            value={finnhubApiKey}
+                            disabled={newsSources.enabled === false || !newsSources.useFinnhub}
+                            onChange={(e) => setFinnhubApiKey(e.target.value)}
+                            placeholder="••••••••••••••••••••"
+                            className={`w-full p-2 pr-9 rounded-lg border text-xs focus:outline-none focus:ring-1 focus:ring-[#1D63ED] disabled:opacity-50 ${
+                              isDark
+                                ? 'bg-slate-950 border-slate-700 text-white'
+                                : 'bg-white border-[#DCE3EC] text-[#0F172A]'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowFinnhubKey((v) => !v)}
+                            title={showFinnhubKey ? 'Ocultar clave Finnhub' : 'Mostrar clave Finnhub'}
+                            className={`absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer ${mutedText} hover:text-[#1D63ED]`}
+                          >
+                            {showFinnhubKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
                         </div>
                       </div>
                     </div>
