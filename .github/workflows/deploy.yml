@@ -1,4 +1,4 @@
-name: Deploy TradingNowWeb to GitHub Pages
+﻿name: Deploy TradingNowWeb to GitHub Pages
 
 on:
   push:
@@ -26,20 +26,20 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: home/package-lock.json
 
       - name: Install dependencies
-        working-directory: frontend
+        working-directory: home
         run: npm ci
 
       - name: Build
-        working-directory: frontend
+        working-directory: home
         run: npm run build
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v4
         with:
-          path: frontend/dist
+          path: home/dist
 
   deploy:
     environment:
