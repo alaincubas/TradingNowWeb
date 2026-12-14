@@ -798,3 +798,262 @@ export async function validateFinnhubApiKey(apiKey) {
     return { ok: false, message: 'Error de red' };
   }
 }
+
+
+const INSTITUTION_DEFS = [
+  { pattern: 'goldman sachs', code: 'GS', name: 'Goldman Sachs', badgeBg: '#1D63ED' },
+  { pattern: 'jpmorgan', code: 'JPM', name: 'JPMorgan', badgeBg: '#78350F' },
+  { pattern: 'jp morgan', code: 'JPM', name: 'JPMorgan', badgeBg: '#78350F' },
+  { pattern: 'morgan stanley', code: 'MS', name: 'Morgan Stanley', badgeBg: '#1D63ED' },
+  { pattern: 'bank of america', code: 'BAC', name: 'Bank of America', badgeBg: '#B91C1C' },
+  { pattern: 'bofa', code: 'BAC', name: 'Bank of America', badgeBg: '#B91C1C' },
+  { pattern: 'blackrock', code: 'BR', name: 'BlackRock', badgeBg: '#0F172A' },
+  { pattern: 'citigroup', code: 'C', name: 'Citigroup', badgeBg: '#0369A1' },
+  { pattern: 'citibank', code: 'C', name: 'Citigroup', badgeBg: '#0369A1' },
+  { pattern: 'wells fargo', code: 'WFC', name: 'Wells Fargo', badgeBg: '#B91C1C' },
+  { pattern: 'ubs', code: 'UBS', name: 'UBS', badgeBg: '#991B1B' },
+  { pattern: 'barclays', code: 'BARC', name: 'Barclays', badgeBg: '#0284C7' },
+  { pattern: 'wedbush', code: 'WED', name: 'Wedbush', badgeBg: '#4338CA' },
+  { pattern: 'jefferies', code: 'JEF', name: 'Jefferies', badgeBg: '#1E293B' },
+];
+
+const INST_BULL_TERMS = [
+  'upgrade', 'upgrades', 'raised', 'raises', 'buy', 'outperform', 'overweight',
+  'bullish', 'boost', 'boosts', 'positive', 'top pick', 'target to', 'hikes', 'upside'
+];
+
+const INST_BEAR_TERMS = [
+  'downgrade', 'downgrades', 'cut', 'cuts', 'sell', 'underperform', 'underweight',
+  'bearish', 'lowers', 'lowered', 'cautious', 'caution', 'warning', 'warns', 'risk'
+];
+
+function capitalizeEs(str) {
+  if (!str) return '';
+  return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+function formatEtShortDate(dateObj) {
+  const parts = new Intl.DateTimeFormat('es-ES', {
+    timeZone: 'America/New_York',
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+  }).formatToParts(dateObj);
+
+  const wd = capitalizeEs((parts.find((p) => p.type === 'weekday')?.value || '').replace('.', ''));
+  const day = parts.find((p) => p.type === 'day')?.value || '';
+  const mo = capitalizeEs((parts.find((p) => p.type === 'month')?.value || '').replace('.', ''));
+  return `${wd} ${day} ${mo}`.trim();
+}
+
+function getEtDateKey(dateObj) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(dateObj);
+}
+
+function tryBuildInstitutionalItem(headline, summary, url, timestampMs) {
+  if (!headline) return null;
+  const combined = `${headline} ${summary}`.toLowerCase();
+
+  for (const inst of INSTITUTION_DEFS) {
+    if (!combined.includes(inst.pattern)) continue;
+
+    let bull = 0;
+    let bear = 0;
+    for (const w of INST_BULL_TERMS) if (combined.includes(w)) bull++;
+    for (const w of INST_BEAR_TERMS) if (combined.includes(w)) bear++;
+
+    const bias = bull > bear ? 'Alcista' : bear > bull ? 'Bajista' : 'Neutral';
+    const timeEt = timestampMs ? `${formatEtTime(timestampMs)} ET` : '--:-- ET';
+
+    return {
+      code: inst.code,
+      name: inst.name,
+      badgeBg: inst.badgeBg,
+      time: timeEt,
+      bias,
+      summary: headline,
+      url: url || '',
+      timestamp: timestampMs || 0,
+    };
+  }
+  return null;
+}
+
+async function fetchWeeklyEconomicEvents(finnhubApiKey) {
+  const todayKey = getEtDateKey(new Date());
+  const events = [];
+
+  // 1. Feed semanal económico público (USD)
+  try {
+    const res = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json');
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        for (const item of data) {
+          if (String(item.country || '').toUpperCase() !== 'USD') continue;
+          const title = String(item.title || '').trim();
+          const impRaw = String(item.impact || '').toLowerCase();
+          if (!title || impRaw === 'holiday') continue;
+
+          const d = item.date ? new Date(item.date) : new Date();
+          const ts = Number.isNaN(d.getTime()) ? Date.now() : d.getTime();
+          const impact = impRaw === 'high' ? 'Alto' : impRaw === 'medium' ? 'Medio' : 'Bajo';
+
+          events.push({
+            date: formatEtShortDate(new Date(ts)),
+            timeEt: formatEtTime(ts),
+            event: title,
+            impact,
+            isToday: getEtDateKey(new Date(ts)) === todayKey,
+            timestamp: ts,
+          });
+        }
+      }
+    }
+  } catch {}
+
+  // 2. Respaldo con Finnhub Economic Calendar si hay token
+  if (events.length === 0 && finnhubApiKey) {
+    try {
+      const now = new Date();
+      const from = new Date(now.getTime() - 2 * 86400000).toISOString().slice(0, 10);
+      const to = new Date(now.getTime() + 5 * 86400000).toISOString().slice(0, 10);
+      const url = `https://finnhub.io/api/v1/calendar/economic?from=${from}&to=${to}&token=${encodeURIComponent(finnhubApiKey.trim())}`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const json = await res.json();
+        const arr = Array.isArray(json?.economicCalendar) ? json.economicCalendar : [];
+        for (const item of arr) {
+          if (String(item.country || '').toUpperCase() !== 'US') continue;
+          const title = String(item.event || '').trim();
+          if (!title) continue;
+          const d = item.time ? new Date(item.time) : new Date();
+          const ts = Number.isNaN(d.getTime()) ? Date.now() : d.getTime();
+          const impRaw = String(item.impact || '').toLowerCase();
+          const impact = impRaw === 'high' || impRaw === '3' ? 'Alto' : impRaw === 'medium' || impRaw === '2' ? 'Medio' : 'Bajo';
+
+          events.push({
+            date: formatEtShortDate(new Date(ts)),
+            timeEt: formatEtTime(ts),
+            event: title,
+            impact,
+            isToday: getEtDateKey(new Date(ts)) === todayKey,
+            timestamp: ts,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  events.sort((a, b) => a.timestamp - b.timestamp);
+  return events.slice(0, 12);
+}
+
+async function fetchLiveInstitutionalNotes({ alpacaCreds, finnhubApiKey }) {
+  const tasks = [];
+
+  // Yahoo Finance RSS (índices y megacaps)
+  tasks.push(
+    (async () => {
+      const rssUrl = 'https://feeds.finance.yahoo.com/rss/2.0/headline?s=SPY,QQQ,NVDA,AAPL,MSFT,AMZN,META,TSLA&region=US&lang=en-US';
+      const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
+      const res = await fetch(apiUrl);
+      if (!res.ok) return [];
+      const data = await res.json();
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const out = [];
+      for (const it of items) {
+        const iso = it.pubDate ? it.pubDate.replace(' ', 'T') + 'Z' : '';
+        const ts = iso ? new Date(iso).getTime() : 0;
+        const note = tryBuildInstitutionalItem(it.title || '', it.description || '', it.link || '', ts);
+        if (note) out.push(note);
+      }
+      return out;
+    })()
+  );
+
+  // Alpaca News (Benzinga general)
+  if (alpacaCreds?.apiKey && alpacaCreds?.apiSecret) {
+    tasks.push(
+      (async () => {
+        const startIso = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
+        const url = `https://data.alpaca.markets/v1beta1/news?start=${encodeURIComponent(startIso)}&limit=50&sort=desc`;
+        const res = await fetch(url, { headers: buildHeaders(alpacaCreds.apiKey, alpacaCreds.apiSecret) });
+        if (!res.ok) return [];
+        const data = await res.json();
+        const arr = Array.isArray(data?.news) ? data.news : [];
+        const out = [];
+        for (const it of arr) {
+          const ts = it.created_at ? new Date(it.created_at).getTime() : 0;
+          const note = tryBuildInstitutionalItem(it.headline || '', it.summary || '', it.url || '', ts);
+          if (note) out.push(note);
+        }
+        return out;
+      })()
+    );
+  }
+
+  // Finnhub General Market News
+  if (finnhubApiKey) {
+    tasks.push(
+      (async () => {
+        const url = `https://finnhub.io/api/v1/news?category=general&token=${encodeURIComponent(finnhubApiKey.trim())}`;
+        const res = await fetch(url);
+        if (!res.ok) return [];
+        const arr = await res.json();
+        if (!Array.isArray(arr)) return [];
+        const out = [];
+        for (const it of arr.slice(0, 60)) {
+          const ts = it.datetime ? Number(it.datetime) * 1000 : 0;
+          const note = tryBuildInstitutionalItem(it.headline || '', it.summary || '', it.url || '', ts);
+          if (note) out.push(note);
+        }
+        return out;
+      })()
+    );
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const combined = [];
+  for (const r of settled) {
+    if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+      combined.push(...r.value);
+    }
+  }
+
+  combined.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+  const seen = new Set();
+  const unique = [];
+  for (const n of combined) {
+    const key = `${n.code}:${n.summary.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 45)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(n);
+    if (unique.length >= 10) break;
+  }
+
+  return unique;
+}
+
+export async function getLiveMarketContext({ alpacaCreds, finnhubApiKey }) {
+  const [weeklyEvents, institutionalNotes] = await Promise.all([
+    fetchWeeklyEconomicEvents(finnhubApiKey),
+    fetchLiveInstitutionalNotes({ alpacaCreds, finnhubApiKey }),
+  ]);
+
+  const todayHighImpact = weeklyEvents.filter((e) => e.isToday && e.impact === 'Alto');
+  const updatedEt = formatEtTime(Date.now());
+
+  return {
+    weeklyEvents,
+    todayHighImpact,
+    institutionalNotes,
+    updatedEt,
+  };
+}

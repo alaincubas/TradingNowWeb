@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
+  ExternalLink,
   AlertCircle,
   ArrowDown,
   ArrowUp,
@@ -12,6 +13,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  RefreshCw,
   Eye,
   EyeOff,
   Globe,
@@ -35,6 +37,7 @@ import {
 import {
   evaluateSignalCriteria,
   getAlpacaAccount,
+  getLiveMarketContext,
   getMultiSourceTickerNews,
   loadFinnhubApiKey,
   saveFinnhubApiKey,
@@ -612,6 +615,1119 @@ function PremarketChart({ signal, candlesOverride, isDark }) {
 // COMPONENTE PRINCIPAL: TRADERNOW v1.0
 // ============================================================================
 
+function LiveMarketSentiment({
+  isDark,
+  cardCls,
+  mutedText,
+  dataFeed,
+  isAlpacaConnected
+}) {
+  const [expanded, setExpanded] = useState(true);
+  const [breadth, setBreadth] = useState(null);
+  const [vix, setVix] = useState(null);
+  const [status, setStatus] = useState('Consultando Alpaca...');
+  const [vixError, setVixError] = useState(false);
+
+  // AMPLITUD REAL DEL S&P 500
+
+  useEffect(() => {
+    let stopped = false;
+    let timer;
+    let symbols;
+
+    const controller = new AbortController();
+
+    const dateET = t => new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date(t));
+
+    async function refresh() {
+      try {
+        const creds = loadAlpacaCredentials();
+
+        if (!creds?.apiKey || !creds?.apiSecret) {
+          if (!stopped) {
+            setBreadth(null);
+            setStatus('Alpaca desconectada');
+          }
+          return;
+        }
+
+        // LISTA ACTUALIZADA DE COMPONENTES
+
+        if (!symbols) {
+          const res = await fetch(
+            'https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv',
+            { signal: controller.signal }
+          );
+
+          if (!res.ok) {
+            throw new Error('Lista S&P 500 no disponible');
+          }
+
+          symbols = [...new Set(
+            (await res.text())
+              .trim()
+              .split(/\r?\n/)
+              .slice(1)
+              .map(row =>
+                row.split(',')[0].trim().replace(/"/g, '')
+              )
+              .filter(s => /^[A-Z][A-Z0-9.-]*$/.test(s))
+          )];
+
+          if (symbols.length < 490 || symbols.length > 520) {
+            symbols = null;
+            throw new Error('Lista S&P 500 incompleta');
+          }
+        }
+
+        // UTILIZAR EL FEED CONFIGURADO EN TRADERNOW
+
+        const feed = String(dataFeed || 'iex').toLowerCase();
+
+        // CONSULTAR ALPACA EN GRUPOS DE 100
+
+        const batches = [];
+
+        for (let i = 0; i < symbols.length; i += 100) {
+          batches.push(symbols.slice(i, i + 100));
+        }
+
+        const snapshots = Object.assign(
+          {},
+          ...await Promise.all(
+            batches.map(async batch => {
+              const url = new URL(
+                'https://data.alpaca.markets/v2/stocks/snapshots'
+              );
+
+              url.searchParams.set('symbols', batch.join(','));
+              url.searchParams.set('feed', feed);
+
+              const res = await fetch(url, {
+                signal: controller.signal,
+                headers: {
+                  'APCA-API-KEY-ID': creds.apiKey,
+                  'APCA-API-SECRET-KEY': creds.apiSecret
+                }
+              });
+
+              if (!res.ok) {
+                throw new Error(`Alpaca HTTP ${res.status}`);
+              }
+
+              return await res.json();
+            })
+          )
+        );
+
+        // VALIDAR COTIZACIONES DISPONIBLES
+
+        const rows = symbols
+          .map(s => snapshots[s])
+          .filter(x =>
+            x?.latestTrade?.t &&
+            Number(x.latestTrade.p) > 0
+          );
+
+        const dates = rows
+          .map(x => dateET(x.latestTrade.t))
+          .sort();
+
+        const day = dates.at(-1);
+
+        let advancing = 0;
+        let declining = 0;
+        let unchanged = 0;
+        let newest = 0;
+
+        // COMPARAR CON EL CIERRE REGULAR ANTERIOR
+
+        for (const x of rows) {
+
+          if (dateET(x.latestTrade.t) !== day) continue;
+
+          const refs = [x.dailyBar, x.prevDailyBar]
+            .filter(b =>
+              b?.t &&
+              Number(b.c) > 0 &&
+              dateET(b.t) < day
+            )
+            .sort((a,b) =>
+              Date.parse(b.t) - Date.parse(a.t)
+            );
+
+          if (!refs.length) continue;
+
+          const diff =
+            Number(x.latestTrade.p) - Number(refs[0].c);
+
+          if (diff > 0.000001) advancing++;
+          else if (diff < -0.000001) declining++;
+          else unchanged++;
+
+          newest = Math.max(
+            newest,
+            Date.parse(x.latestTrade.t)
+          );
+        }
+
+        const total = advancing + declining + unchanged;
+
+        if (!total) {
+          throw new Error('No hay cotizaciones comparables');
+        }
+
+        if (!stopped) {
+          setBreadth({
+            advancing,
+            declining,
+            unchanged,
+            total,
+            universe: symbols.length,
+            newest,
+            day,
+            feed
+          });
+
+          setStatus('');
+        }
+
+      } catch (err) {
+        if (!stopped) {
+          setStatus(err.message || 'Error de consulta');
+        }
+      } finally {
+        if (!stopped) {
+          timer = setTimeout(refresh, 60000);
+        }
+      }
+    }
+
+    setBreadth(null);
+    refresh();
+
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+
+  }, [dataFeed, isAlpacaConnected]);
+
+  // VIX REAL - CIERRE OFICIAL
+
+  useEffect(() => {
+    let stopped = false;
+    let timer;
+
+    const controller = new AbortController();
+
+    async function refreshVix() {
+      try {
+
+        let rows = [];
+
+        const sources = [
+          'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv',
+          'https://raw.githubusercontent.com/datasets/finance-vix/main/data/vix-daily.csv'
+        ];
+
+        for (const url of sources) {
+          try {
+
+            const res = await fetch(url, {
+              signal: controller.signal
+            });
+
+            if (!res.ok) continue;
+
+            rows = (await res.text())
+              .trim()
+              .split(/\r?\n/)
+              .slice(1)
+              .map(line => {
+                const [date,,,,close] = line.split(',');
+                const [m,d,y] = date.split('/');
+
+                return {
+                  date: y
+                    ? `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`
+                    : date,
+                  close: Number(close)
+                };
+              })
+              .filter(x =>
+                /^\d{4}-\d{2}-\d{2}$/.test(x.date) &&
+                x.close > 0
+              )
+              .sort((a,b) =>
+                a.date.localeCompare(b.date)
+              );
+
+            if (rows.length >= 2) break;
+
+          } catch {
+            if (stopped) return;
+          }
+        }
+
+        if (rows.length < 2) {
+          throw new Error('VIX no disponible');
+        }
+
+        const last = rows.at(-1);
+        const prev = rows.at(-2);
+
+        if (!stopped) {
+          setVix({
+            value: last.close,
+            change: 100 * (last.close / prev.close - 1),
+            date: last.date
+          });
+
+          setVixError(false);
+        }
+
+      } catch {
+        if (!stopped) setVixError(true);
+      } finally {
+        if (!stopped) {
+          timer = setTimeout(refreshVix, 900000);
+        }
+      }
+    }
+
+    refreshVix();
+
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+
+  }, []);
+
+  // CALCULAR PORCENTAJES REALES
+
+  const pct = n =>
+    breadth ? 100 * n / breadth.total : 0;
+
+  const bias =
+    !breadth ||
+    breadth.total / breadth.universe < 0.8 ||
+    status
+      ? 'Sin confirmar'
+      : pct(breadth.advancing) >= 55
+        ? 'Alcista'
+        : pct(breadth.declining) >= 55
+          ? 'Bajista'
+          : 'Neutral';
+
+  const colors = [
+    '#16A34A',
+    '#DC2626',
+    '#64748B'
+  ];
+
+  const counts = [
+    breadth?.advancing,
+    breadth?.declining,
+    breadth?.unchanged
+  ];
+
+  const time = breadth
+    ? new Intl.DateTimeFormat('es-US', {
+        timeZone: 'America/New_York',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).format(new Date(breadth.newest))
+    : '';
+
+  // INTERFAZ ORIGINAL
+
+  return (
+    <section className={`rounded-xl border p-3 ${cardCls}`}>
+
+      <button
+        type="button"
+        onClick={() => setExpanded(v => !v)}
+        className="w-full flex items-center justify-between text-left cursor-pointer"
+      >
+        <span className="text-[14px] font-extrabold flex items-center gap-2">
+          <BarChart2 className="w-4 h-4" />
+          Sentimiento del mercado
+        </span>
+
+        <span className="flex items-center gap-2">
+          <span className={`text-[10px] font-medium ${mutedText}`}>
+            {breadth
+              ? `S&P 500 · ${breadth.total}/${breadth.universe} · ${breadth.feed.toUpperCase()} · ${breadth.day} ${time} ET`
+              : 'S&P 500 · Alpaca'}
+          </span>
+
+          {expanded
+            ? <ChevronUp className="w-4 h-4" />
+            : <ChevronDown className="w-4 h-4" />}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="mt-2">
+
+          <div className="flex flex-row items-center gap-3">
+
+            <div className={`grid grid-cols-3 divide-x rounded-lg border px-2 py-1.5 text-center shrink-0 w-[235px] tabular-nums ${
+              isDark
+                ? 'bg-slate-900/60 border-slate-800 divide-slate-800'
+                : 'bg-[#F8FAFC] border-[#D8E0EA] divide-[#D8E0EA]'
+            }`}>
+
+              {['Subiendo', 'Bajando', 'Sin cambio'].map((label,i) => (
+                <div className="px-1" key={label}>
+                  <div className={`text-[11px] font-medium ${mutedText}`}>
+                    {label}
+                  </div>
+                  <div
+                    style={{color: colors[i]}}
+                    className="text-lg font-extrabold leading-tight"
+                  >
+                    {counts[i] ?? '—'}
+                  </div>
+                </div>
+              ))}
+
+            </div>
+
+            <div className="flex-1 min-w-0 flex flex-col justify-center gap-2">
+
+              <div className="h-6 w-full rounded-md overflow-hidden flex text-[11px] font-bold text-white tabular-nums bg-slate-400/30">
+
+                {breadth && counts.map((n,i) =>
+                  n > 0 && (
+                    <div
+                      key={i}
+                      title={`${n} acciones`}
+                      style={{
+                        width: `${pct(n)}%`,
+                        backgroundColor:
+                          i === 0 ? '#168A1E' :
+                          i === 1 ? '#DC2626' :
+                          '#7F8C9B'
+                      }}
+                      className="flex items-center justify-center overflow-hidden whitespace-nowrap"
+                    >
+                      {pct(n).toFixed(1)}%
+                    </div>
+                  )
+                )}
+
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+
+                <div className="flex items-center gap-2">
+
+                  <span className="font-semibold">
+                    VIX: <b>{vix ? vix.value.toFixed(2) : '—'}</b>
+                  </span>
+
+                  {vix && (
+                    <span
+                      style={{
+                        color:
+                          vix.change > 0 ? '#DC2626' :
+                          vix.change < 0 ? '#16A34A' :
+                          '#64748B'
+                      }}
+                      className="font-bold"
+                    >
+                      {fmtPct(vix.change)}
+                    </span>
+                  )}
+
+                  <span className={`text-[10px] ${mutedText}`}>
+                    {vix
+                      ? `Cierre ${vix.date}${vixError ? ' · sin actualizar' : ''}`
+                      : 'No disponible'}
+                  </span>
+
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold">
+                    Sentimiento:
+                  </span>
+
+                  <span
+                    style={{
+                      backgroundColor:
+                        bias === 'Alcista' ? '#16A34A' :
+                        bias === 'Bajista' ? '#DC2626' :
+                        '#64748B'
+                    }}
+                    className="px-2.5 py-0.5 rounded-full text-white font-bold text-[11px]"
+                  >
+                    {bias}
+                  </span>
+                </div>
+
+              </div>
+
+            </div>
+
+          </div>
+
+          {(status ||
+            (breadth &&
+             breadth.total / breadth.universe < 0.8)) && (
+            <div className={`mt-1 text-[10px] ${mutedText}`}>
+              {status || 'Cobertura insuficiente para clasificar'}
+            </div>
+          )}
+
+        </div>
+      )}
+
+    </section>
+  );
+}
+
+function classifyTraderNowNews(item) {
+
+  const text = `${item.headline || ''} ${item.summary || ''}`
+    .replace(/<[^>]*>/g, ' ')
+    .toLowerCase();
+
+  const ticker = String(item.ticker || '').toUpperCase();
+
+  const airlineStocks = [
+    'UAL', 'DAL', 'AAL', 'LUV', 'JBLU',
+    'ALK', 'SKYW', 'ALGT', 'ULCC'
+  ];
+
+  // CATALIZADORES ALCISTAS
+
+  const bullishRules = [
+
+    /\b(beats? estimates|beats? expectations|earnings beat)\b/i,
+
+    /\b(revenue beat|better than expected|above expectations)\b/i,
+
+    /\b(raises? guidance|raises? forecast|raises? outlook)\b/i,
+
+    /\b(upgrade[ds]?|upgrading|rating raised)\b/i,
+
+    /\b(raises?|lifts?|increases?)\b.{0,35}\bprice target\b/i,
+
+    /\b(price target raised|price target increased)\b/i,
+
+    /\b(wins? contract|awarded contract|contract win)\b/i,
+
+    /\b(fda approves|fda approval|positive trial results)\b/i,
+
+    /\b(record profits?|record revenue|strong demand)\b/i,
+
+    /\b(dividend increase|increases dividend)\b/i,
+
+    /\b(share repurchase|stock buyback|share buyback)\b/i,
+
+    /\b(profit growth|earnings growth)\b/i
+
+  ];
+
+  // CATALIZADORES BAJISTAS
+
+  const bearishRules = [
+
+    /\b(misses? estimates|misses? expectations|earnings miss)\b/i,
+
+    /\b(revenue miss|below expectations|worse than expected)\b/i,
+
+    /\b(cuts? guidance|cuts? forecast|cuts? outlook)\b/i,
+
+    /\b(downgrade[ds]?|downgrading|rating cut)\b/i,
+
+    /\b(cuts?|lowers?|reduces?)\b.{0,35}\bprice target\b/i,
+
+    /\b(price target lowered|price target cut)\b/i,
+
+    /\b(profit warning|bankruptcy|default on debt)\b/i,
+
+    /\b(fda rejects|failed trial|trial failure)\b/i,
+
+    /\b(dividend cut|cuts dividend|suspends dividend)\b/i,
+
+    /\b(fraud charges|sec charges|criminal investigation)\b/i,
+
+    /\b(production halt|major recall|weak demand)\b/i,
+
+    /\b(unexpected losses|declining profits)\b/i
+
+  ];
+
+  let bullish = bullishRules.some(rule => rule.test(text));
+  let bearish = bearishRules.some(rule => rule.test(text));
+
+  // IMPACTO SECTORIAL: AEROLINEAS Y COMBUSTIBLE
+
+  if (airlineStocks.includes(ticker)) {
+
+    if (
+      /\b(oil|crude|jet fuel|fuel costs?)\b.{0,45}\b(falls?|falling|drops?|dropping|declines?|lower|sinking)\b/i.test(text) ||
+      /\b(falling|lower|sinking|declining)\b.{0,25}\b(oil|crude|fuel costs?)\b/i.test(text)
+    ) {
+      bullish = true;
+    }
+
+    if (
+      /\b(oil|crude|jet fuel|fuel costs?)\b.{0,45}\b(rises?|rising|surges?|higher|climbs?)\b/i.test(text) ||
+      /\b(rising|higher|surging)\b.{0,25}\b(oil|crude|fuel costs?)\b/i.test(text)
+    ) {
+      bearish = true;
+    }
+
+  }
+
+  // INTENSIDAD POTENCIAL
+
+  const highImpact = [
+
+    /\b(earnings beat|earnings miss|beats? estimates|misses? estimates)\b/i,
+
+    /\b(raises?|cuts?|slashes?|withdraws?)\b.{0,30}\b(guidance|forecast|outlook)\b/i,
+
+    /\b(bankruptcy|merger|acquisition|takeover|buyout)\b/i,
+
+    /\b(fda approval|fda approves|fda rejects|failed trial)\b/i,
+
+    /\b(profit warning|fraud charges|sec charges)\b/i,
+
+    /\b(production halt|major recall|major contract)\b/i,
+
+    /\b(ceo resigns|ceo fired)\b/i
+
+  ];
+
+  const mediumImpact = [
+
+    /\b(upgrade[ds]?|downgrade[ds]?|price target)\b/i,
+
+    /\b(earnings|revenue|dividend|buyback)\b/i,
+
+    /\b(contract|partnership|investigation|lawsuit)\b/i,
+
+    /\b(oil|crude|fuel costs?|jet fuel)\b/i,
+
+    /\b(strong demand|weak demand|layoffs)\b/i,
+
+    /\b(profit growth|revenue growth)\b/i
+
+  ];
+
+  const explicitNeutral =
+    /\b(no material impact|no significant impact|rating unchanged|guidance unchanged)\b/i.test(text);
+
+  let direction = 'Indeterminado';
+
+  if (bullish && !bearish) {
+    direction = 'Alcista';
+  } else if (bearish && !bullish) {
+    direction = 'Bajista';
+  } else if (!bullish && !bearish && explicitNeutral) {
+    direction = 'Neutral';
+  }
+
+  let intensity = null;
+
+  if (highImpact.some(rule => rule.test(text))) {
+    intensity = 'Alto';
+  } else if (mediumImpact.some(rule => rule.test(text))) {
+    intensity = 'Medio';
+  } else if (explicitNeutral) {
+    intensity = 'Bajo';
+  }
+
+  const color =
+    direction === 'Alcista' ? '#16A34A' :
+    direction === 'Bajista' ? '#DC2626' :
+    '#64748B';
+
+  const icon =
+    direction === 'Alcista' ? '\u25B2' :
+    direction === 'Bajista' ? '\u25BC' :
+    direction === 'Neutral' ? '\u25CF' :
+    '\u25CB';
+
+  return {
+    direction,
+    intensity,
+    color,
+    icon
+  };
+}
+
+async function getFilteredInstitutionalNews(creds, finnhubKey) {
+
+  const firms = [
+    ['GS', 'Goldman Sachs', 'Goldman Sachs'],
+    ['JPM', 'JPMorgan', 'J\\.?\\s?P\\.?\\s?Morgan|JP Morgan'],
+    ['MS', 'Morgan Stanley', 'Morgan Stanley'],
+    ['BAC', 'Bank of America', 'Bank of America|BofA'],
+    ['UBS', 'UBS', 'UBS'],
+    ['CITI', 'Citigroup', 'Citigroup|Citi'],
+    ['BAR', 'Barclays', 'Barclays'],
+    ['WF', 'Wells Fargo', 'Wells Fargo'],
+    ['DB', 'Deutsche Bank', 'Deutsche Bank'],
+    ['BLK', 'BlackRock', 'BlackRock'],
+    ['JEF', 'Jefferies', 'Jefferies'],
+    ['RBC', 'RBC Capital Markets', 'RBC Capital Markets|RBC'],
+    ['HSBC', 'HSBC', 'HSBC'],
+    ['FID', 'Fidelity', 'Fidelity'],
+    ['VAN', 'Vanguard', 'Vanguard'],
+    ['BTIG', 'BTIG', 'BTIG'],
+    ['TD', 'TD Cowen', 'TD Cowen'],
+    ['BER', 'Bernstein', 'Bernstein']
+  ];
+
+  // DOMINIOS FINANCIEROS PERMITIDOS
+
+  const allowedHosts = [
+    'reuters.com',
+    'bloomberg.com',
+    'cnbc.com',
+    'benzinga.com',
+    'finance.yahoo.com',
+    'marketwatch.com',
+    'seekingalpha.com',
+    'barrons.com',
+    'wsj.com',
+    'investopedia.com'
+  ];
+
+  const marketSymbols = [
+    'SPY', 'QQQ', 'DIA', 'IWM',
+    'NVDA', 'AAPL', 'MSFT', 'AMZN',
+    'GOOGL', 'GOOG', 'META', 'TSLA',
+    'AVGO', 'AMD', 'NFLX', 'UAL',
+    'DAL', 'JPM', 'BAC', 'XOM', 'WMT',
+    'COST', 'ORCL', 'PLTR', 'MU'
+  ];
+
+  const colors = [
+    '#1D63ED', '#334155',
+    '#0F766E', '#991B1B'
+  ];
+
+  // FECHA REAL DE NUEVA YORK
+
+  const dateET = value => {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(new Date(value));
+
+    const get = type =>
+      parts.find(p => p.type === type)?.value;
+
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  };
+
+  const today = dateET(Date.now());
+
+  const previous = new Date(
+    `${today}T00:00:00Z`
+  );
+
+  previous.setUTCDate(
+    previous.getUTCDate() - 1
+  );
+
+  const yesterday = previous
+    .toISOString()
+    .slice(0, 10);
+
+  // VALIDACION DE FUENTES
+
+  function sourceHost(value) {
+    try {
+      const url = new URL(value);
+
+      if (url.protocol !== 'https:') return '';
+
+      const host = url.hostname.toLowerCase();
+
+      return allowedHosts.find(domain =>
+        host === domain ||
+        host.endsWith('.' + domain)
+      ) || '';
+
+    } catch {
+      return '';
+    }
+  }
+
+  // CONSULTAS HTTP
+
+  async function request(url, headers = {}) {
+
+    const res = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(15000)
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    return res.json();
+  }
+
+  // FUENTE 1: ALPACA
+
+  async function alpacaInstitutional() {
+
+    const url = new URL(
+      'https://data.alpaca.markets/v1beta1/news'
+    );
+
+    url.searchParams.set(
+      'symbols',
+      marketSymbols.join(',')
+    );
+
+    url.searchParams.set(
+      'start',
+      `${yesterday}T00:00:00Z`
+    );
+
+    url.searchParams.set('limit', '50');
+    url.searchParams.set('sort', 'desc');
+
+    const articles = [];
+
+    for (let page = 0; page < 3; page++) {
+
+      const data = await request(url, {
+        'APCA-API-KEY-ID': creds.apiKey,
+        'APCA-API-SECRET-KEY': creds.apiSecret
+      });
+
+      if (!Array.isArray(data.news)) {
+        throw new Error('Respuesta Alpaca invalida');
+      }
+
+      articles.push(...data.news);
+
+      if (!data.next_page_token) break;
+
+      url.searchParams.set(
+        'page_token',
+        data.next_page_token
+      );
+    }
+
+    return articles.map(n => ({
+      headline: n.headline || '',
+      summary: n.summary || '',
+      timestamp: Date.parse(n.created_at),
+      source: n.source || 'Alpaca',
+      symbols: n.symbols || [],
+      language: n.language || '',
+      url: n.url || ''
+    }));
+  }
+
+  // FUENTE 2: FINNHUB
+
+  async function finnhubInstitutional() {
+
+    const url = new URL(
+      'https://finnhub.io/api/v1/news'
+    );
+
+    url.searchParams.set('category', 'general');
+    url.searchParams.set('token', finnhubKey.trim());
+
+    const data = await request(url);
+
+    if (!Array.isArray(data)) {
+      throw new Error('Respuesta Finnhub invalida');
+    }
+
+    return data.map(n => ({
+      headline: n.headline || '',
+      summary: n.summary || '',
+      timestamp: Number(n.datetime) * 1000,
+      source: n.source || 'Finnhub',
+      symbols: String(n.related || '').split(','),
+      language: n.language || '',
+      url: n.url || ''
+    }));
+  }
+
+  // FUENTE 3: YAHOO FINANCE
+  // UTILIZA EL PROXY LOCAL EXISTENTE
+
+  async function yahooInstitutional(symbol) {
+
+    const query = new URLSearchParams({
+      s: symbol,
+      region: 'US',
+      lang: 'en-US'
+    });
+
+    const res = await fetch(
+      `/api/tradernow/yahoo-news?${query}`,
+      {
+        signal: AbortSignal.timeout(15000),
+        cache: 'no-store'
+      }
+    );
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const xml = new DOMParser().parseFromString(
+      await res.text(),
+      'application/xml'
+    );
+
+    if (
+      xml.querySelector('parsererror') ||
+      !xml.querySelector('channel')
+    ) {
+      throw new Error('RSS invalido');
+    }
+
+    return [...xml.querySelectorAll('item')]
+      .map(item => {
+
+        const read = name =>
+          item.getElementsByTagName(name)[0]
+            ?.textContent?.trim() || '';
+
+        return {
+          headline: read('title'),
+          summary: read('description'),
+          timestamp: Date.parse(read('pubDate')),
+          source: 'Yahoo Finance',
+          symbols: [],
+          language: '',
+          url: read('link')
+        };
+      });
+  }
+
+  // CONSULTAR PROVEEDORES SIMULTANEAMENTE
+
+  const tasks = [];
+
+  if (creds?.apiKey && creds?.apiSecret) {
+    tasks.push(alpacaInstitutional());
+  }
+
+  if (finnhubKey?.trim()) {
+    tasks.push(finnhubInstitutional());
+  }
+
+  for (const symbol of [
+    'SPY', 'QQQ', 'NVDA', 'AAPL',
+    'MSFT', 'AMZN', 'META', 'TSLA'
+  ]) {
+    tasks.push(yahooInstitutional(symbol));
+  }
+
+  const results = await Promise.allSettled(tasks);
+
+  const successful = results.filter(
+    r => r.status === 'fulfilled'
+  );
+
+  if (successful.length === 0) {
+    return {
+      notes: [],
+      status: 'No se pudieron consultar las fuentes.'
+    };
+  }
+
+  const articles = successful.flatMap(
+    r => r.value
+  );
+
+  // FILTRAR IDIOMA Y MERCADO ESTADOUNIDENSE
+
+  const usMarket =
+    /\b(wall street|u\.?s\.? stocks|u\.?s\.? market|nasdaq|s&p 500|dow jones|russell 2000|federal reserve|mercado estadounidense|estados unidos|nvidia|apple|microsoft|amazon|alphabet|tesla|netflix|broadcom|united airlines|walmart|costco|oracle)\b/i;
+
+  const foreignLanguage =
+    /\b(aktien|aktie|aktuelle nachrichten|stuft|kaufen|verkaufen|kursziel|anleger|börsen|erwartet|erhöht|senkt|analysten)\b/i;
+
+  // LA INSTITUCION DEBE EMITIR
+  // UNA OPINION O RECOMENDACION
+
+  const action =
+    '(?:upgrades?|downgrades?|raises?|cuts?|lowers?|reiterates?|maintains?|initiates?|expects?|forecasts?|predicts?|recommends?|warns?|sees|says|rates?|sets?|projects?|eleva|reduce|rebaja|recomienda|mantiene|advierte|pronostica|estima)';
+
+  const allowedActions =
+    /\b(price target|rating|upgrade|downgrade|overweight|underweight|outlook|forecast|guidance|market|stocks|earnings|buy|sell|hold|bullish|bearish|recession|precio objetivo|perspectiva|prevision|alcista|bajista|mercado|acciones)\b/i;
+
+  // DIRECCION ESTIMADA
+
+  function institutionalBias(text) {
+
+    const positive =
+      /\b(upgrade[ds]?|raises? price target|higher price target|overweight|bullish|upside|eleva el precio objetivo|alcista)\b/i.test(text);
+
+    const negative =
+      /\b(downgrade[ds]?|cuts? price target|lowers? price target|underweight|bearish|downside|reduce el precio objetivo|bajista)\b/i.test(text);
+
+    const neutral =
+      /\b(neutral rating|hold rating|equal weight|market perform|sector perform)\b/i.test(text);
+
+    if (positive && !negative) return 'Alcista';
+    if (negative && !positive) return 'Bajista';
+    if (neutral && !positive && !negative) return 'Neutral';
+
+    return 'Indeterminado';
+  }
+
+  // SELECCION FINAL
+
+  const seen = new Set();
+  const notes = [];
+
+  articles.sort(
+    (a, b) => b.timestamp - a.timestamp
+  );
+
+  for (const item of articles) {
+
+    if (
+      !item.headline ||
+      !Number.isFinite(item.timestamp) ||
+      item.timestamp > Date.now()
+    ) continue;
+
+    const day = dateET(item.timestamp);
+
+    if (day !== today && day !== yesterday) {
+      continue;
+    }
+
+    const host = sourceHost(item.url);
+
+    if (!host) continue;
+
+    const lang = String(
+      item.language || ''
+    ).toLowerCase();
+
+    if (
+      lang &&
+      !/^(en|es)(?:$|[-_])|^(eng|spa|english|spanish)$/.test(lang)
+    ) continue;
+
+    const headline = item.headline
+      .replace(/<[^>]*>/g, ' ')
+      .trim();
+
+    const summary = String(item.summary || '')
+      .replace(/<[^>]*>/g, ' ');
+
+    const text = `${headline} ${summary}`;
+
+    if (foreignLanguage.test(headline)) continue;
+
+    const hasUSSymbol = item.symbols.some(s =>
+      marketSymbols.includes(
+        String(s).trim().toUpperCase()
+      )
+    );
+
+    const tickerMention = marketSymbols.some(s =>
+      new RegExp(`\\b${s}\\b`).test(headline)
+    );
+
+    if (
+      !usMarket.test(text) &&
+      !hasUSSymbol &&
+      !tickerMention
+    ) continue;
+
+    if (!allowedActions.test(text)) continue;
+
+    // ATRIBUCION INSTITUCIONAL
+
+    const firm = firms.find(f => {
+
+      const pattern = new RegExp(
+        `\\b(?:${f[2]})\\b` +
+        `(?:\\s+(?:analysts?|strategists?|economists?|researchers?)){0,2}` +
+        `\\s*[:,-]?\\s*${action}\\b`,
+        'i'
+      );
+
+      return pattern.test(headline);
+    });
+
+    if (!firm) continue;
+
+    // ELIMINAR DUPLICADOS
+
+    const key = headline
+      .toLowerCase()
+      .replace(/[^a-z0-9 ]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (seen.has(key)) continue;
+
+    seen.add(key);
+
+    const index = firms.indexOf(firm);
+
+    const time = new Intl.DateTimeFormat('es-US', {
+      timeZone: 'America/New_York',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).format(new Date(item.timestamp));
+
+    notes.push({
+      code: firm[0],
+      name: firm[1],
+      badgeBg: colors[index % colors.length],
+      time: `${time} ET`,
+      bias: institutionalBias(headline),
+      summary: `${headline} - ${host}`,
+      source: host,
+      url: item.url
+    });
+
+    if (notes.length >= 20) break;
+  }
+
+  return {
+    notes,
+    status: notes.length
+      ? ''
+      : results.some(r => r.status === 'rejected')
+        ? 'Sin perspectivas verificadas. Consulta parcial.'
+        : 'No hay perspectivas institucionales relevantes hoy ni ayer.'
+  };
+}
+
 export default function App() {
   const [theme, setTheme] = useState('light');
   const isDark = theme === 'dark';
@@ -959,43 +2075,679 @@ export default function App() {
   const [newsSources, setNewsSources] = useState(() => loadNewsSourcesConfig());
   const [activeNews, setActiveNews] = useState([]);
   const [isLoadingNews, setIsLoadingNews] = useState(false);
+  const [weeklyCalendar, setWeeklyCalendar] = useState(WEEKLY_CALENDAR);
+  const [todayHighImpactEvents, setTodayHighImpactEvents] = useState([]);
+  const [institutionalNotes, setInstitutionalNotes] = useState([]);
+  const [institutionalStatus, setInstitutionalStatus] = useState('Consultando fuentes...');
+  const [marketContextUpdatedAt, setMarketContextUpdatedAt] = useState('08:15 ET');
+  const [isRefreshingContext, setIsRefreshingContext] = useState(false);
+
+  const refreshMarketContext = useCallback(async () => {
+    setIsRefreshingContext(true);
+
+    setInstitutionalStatus('Consultando fuentes...');
+
+    const institutionalTask = getFilteredInstitutionalNews(
+      loadAlpacaCredentials(),
+      finnhubApiKey
+    ).catch(() => ({
+      notes: [],
+      status: 'Error consultando perspectivas institucionales.'
+    }));
+    try {
+      const creds = loadAlpacaCredentials();
+      const ctx = await getLiveMarketContext({
+        alpacaCreds: creds,
+        finnhubApiKey,
+      });
+      if (ctx.weeklyEvents.length > 0) {
+        setWeeklyCalendar(ctx.weeklyEvents);
+      }
+      setTodayHighImpactEvents(ctx.todayHighImpact || []);
+
+      if (ctx.updatedEt) {
+        setMarketContextUpdatedAt(`${ctx.updatedEt} ET`);
+      }
+    } catch {
+      // Mantener respaldo existente si falla la red
+    } finally {
+
+      const institutional = await institutionalTask;
+
+      setInstitutionalNotes(institutional.notes);
+      setInstitutionalStatus(institutional.status);
+
+      setIsRefreshingContext(false);
+    }
+  }, [finnhubApiKey]);
+
+  useEffect(() => {
+    refreshMarketContext();
+  }, [refreshMarketContext, isAlpacaConnected]);
 
   const activeNewsTicker = selectedSignal?.ticker || selectedTicker;
 
+  const [newsQueryStatus, setNewsQueryStatus] = useState('');
+  const [newsProviderReport, setNewsProviderReport] = useState(null);
+
   useEffect(() => {
     let cancelled = false;
-    async function loadSelectedCardNews() {
-      if (!activeNewsTicker) {
+    let timer;
+
+    const ticker = String(activeNewsTicker || '')
+      .trim()
+      .toUpperCase();
+
+    // FECHA DE NUEVA YORK
+
+    function dateET(value) {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(new Date(value));
+
+      const get = type =>
+        parts.find(p => p.type === type)?.value;
+
+      return `${get('year')}-${get('month')}-${get('day')}`;
+    }
+
+    function formatTime(value) {
+      return new Intl.DateTimeFormat('es-US', {
+        timeZone: 'America/New_York',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).format(new Date(value));
+    }
+
+    // FILTRO DE CATALIZADORES
+
+    const catalystRules = [
+
+      /\b(earnings|quarterly results|eps|revenue beat|revenue miss)\b/i,
+
+      /\b(guidance|raises forecast|cuts forecast|outlook raised|outlook cut)\b/i,
+
+      /\b(upgrade[ds]?|downgrade[ds]?|price target|rating cut|rating raised)\b/i,
+
+      /\b(acquisition|merger|takeover|buyout|acquire[ds]?)\b/i,
+
+      /\b(wins contract|awarded contract|major contract|strategic partnership)\b/i,
+
+      /\b(fda approval|fda approves|fda rejects|clinical trial results)\b/i,
+
+      /\b(lawsuit|investigation|fraud|sec charges|antitrust)\b/i,
+
+      /\b(bankruptcy|default|restructuring|debt offering|stock offering)\b/i,
+
+      /\b(buyback|share repurchase|dividend cut|special dividend)\b/i,
+
+      /\b(profit warning|production halt|recall|supply disruption)\b/i,
+
+      /\b(ceo resigns|ceo resignation|ceo fired|layoffs)\b/i,
+
+      /\b(why .{0,100}(stock|shares).{0,40}(up|down|higher|lower|moving|falling|rising))\b/i,
+
+      /\b(stock|shares).{0,40}(surge|plunge|jump|tumble|rally|slide).{0,40}(after|on news|following|because)\b/i
+
+    ];
+
+    function relevant(item) {
+      const text = `${item.headline || ''} ${item.summary || ''}`;
+
+      const additionalRules = [
+
+        /\b(oil prices?|crude prices?|jet fuel|fuel costs?)\b/i,
+
+        /\b(shares|stock|airlines?)\b.{0,100}\b(soar|surge|jump|plunge|rally|sink|slide|lift|fall|rise)\w*/i,
+
+        /\b(shares|stock)\b.{0,100}\bhere.s why\b/i,
+
+        /\b(flying high|record high|record low)\b/i,
+
+        /\b(strong demand|weak demand|travel demand|booking trends)\b/i,
+
+        /\b(revenue growth|profit growth|earnings outlook)\b/i,
+
+        /\b(shares|stock)\b.{0,80}\b(up|down)\s+\d+(?:\.\d+)?%/i
+
+      ];
+
+      if (additionalRules.some(rule => rule.test(text))) {
+        return true;
+      }
+
+      return catalystRules.some(
+        rule => rule.test(text)
+      );
+    }
+
+    function safeUrl(value) {
+      try {
+        const url = new URL(value);
+
+        return ['https:', 'http:'].includes(url.protocol)
+          ? url.href
+          : '';
+
+      } catch {
+        return '';
+      }
+    }
+
+    async function request(url, headers) {
+
+      const res = await fetch(url, {
+        headers,
+        signal: AbortSignal.timeout(12000)
+      });
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      return res.json();
+    }
+
+    // ALPACA
+
+    async function alpacaNews(creds, yesterday) {
+
+      const url = new URL(
+        'https://data.alpaca.markets/v1beta1/news'
+      );
+
+      url.searchParams.set('symbols', ticker);
+      url.searchParams.set(
+        'start',
+        `${yesterday}T00:00:00Z`
+      );
+
+      url.searchParams.set('limit', '50');
+      url.searchParams.set('sort', 'desc');
+      url.searchParams.set('include_content', 'false');
+
+      const articles = [];
+
+      // Hasta tres paginas de noticias
+
+      for (let page = 0; page < 3; page++) {
+
+        const data = await request(url, {
+          'APCA-API-KEY-ID': creds.apiKey,
+          'APCA-API-SECRET-KEY': creds.apiSecret
+        });
+
+        if (!Array.isArray(data.news)) {
+          throw new Error('Respuesta inesperada');
+        }
+
+        articles.push(...data.news);
+
+        if (!data.next_page_token) break;
+
+        url.searchParams.set(
+          'page_token',
+          data.next_page_token
+        );
+      }
+
+      return articles.map(n => ({
+        id: `alpaca-${n.id}`,
+        ticker,
+        headline: n.headline,
+        summary: n.summary || '',
+        source: n.source || 'Alpaca',
+        url: safeUrl(n.url),
+        timestamp: Date.parse(n.created_at),
+        bias: 'Posible impacto',
+        barColor: 'amber'
+      }));
+    }
+
+    // FINNHUB
+
+    async function finnhubNews(key, yesterday, today) {
+
+      const url = new URL(
+        'https://finnhub.io/api/v1/company-news'
+      );
+
+      url.searchParams.set('symbol', ticker);
+      url.searchParams.set('from', yesterday);
+      url.searchParams.set('to', today);
+
+      // Autenticacion compatible con navegador
+
+      url.searchParams.set('token', key.trim());
+
+      const data = await request(url, {});
+
+      if (!Array.isArray(data)) {
+        throw new Error('Respuesta inesperada');
+      }
+
+      return data.map(n => ({
+        id: `finnhub-${n.id}`,
+        ticker,
+        headline: n.headline,
+        summary: n.summary || '',
+        source: n.source || 'Finnhub',
+        url: safeUrl(n.url),
+        timestamp: Number(n.datetime) * 1000,
+        bias: 'Posible impacto',
+        barColor: 'amber'
+      }));
+    }
+
+    // CONSULTAR NOTICIAS
+
+    async function yahooNews() {
+
+      const query = new URLSearchParams({
+        s: ticker,
+        region: 'US',
+        lang: 'en-US'
+      });
+
+      const response = await fetch(
+        `/api/tradernow/yahoo-news?${query}`,
+        {
+          signal: AbortSignal.timeout(15000),
+          cache: 'no-store'
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const xml = new DOMParser().parseFromString(
+        await response.text(),
+        'application/xml'
+      );
+
+      if (
+        xml.querySelector('parsererror') ||
+        !xml.querySelector('channel')
+      ) {
+        throw new Error('RSS no disponible');
+      }
+
+      return [...xml.querySelectorAll('item')]
+        .map((item, index) => {
+
+          const read = name =>
+            item.getElementsByTagName(name)[0]
+              ?.textContent?.trim() || '';
+
+          return {
+            id: `yahoo-${ticker}-${read('guid') || index}`,
+            ticker,
+            headline: read('title'),
+            summary: read('description'),
+            source: 'Yahoo Finance',
+            url: safeUrl(read('link')),
+            timestamp: Date.parse(read('pubDate')),
+            bias: 'Posible impacto',
+            barColor: 'amber'
+          };
+
+        });
+    }
+
+    async function refresh() {
+
+      if (cancelled) return;
+
+      if (!ticker || newsSources?.enabled === false) {
+
         setActiveNews([]);
+        setNewsQueryStatus('Noticias desactivadas');
+        setIsLoadingNews(false);
+
         return;
       }
 
       setIsLoadingNews(true);
+
       try {
-        const creds = loadAlpacaCredentials();
-        const items = await getMultiSourceTickerNews(
-          {
-            alpacaCreds: creds,
-            finnhubApiKey,
-            sourcesConfig: newsSources,
-          },
-          activeNewsTicker
+
+        const today = dateET(Date.now());
+
+        const previousDate = new Date(
+          `${today}T00:00:00Z`
         );
-        if (!cancelled) {
-          setActiveNews(items);
+
+        previousDate.setUTCDate(
+          previousDate.getUTCDate() - 1
+        );
+
+        const yesterday = previousDate
+          .toISOString()
+          .slice(0, 10);
+
+        // Hoy y ayer tienen prioridad.
+        // En fin de semana se permite la ultima
+        // sesion del viernes como respaldo.
+
+        const calendarDate = new Date(
+          `${today}T12:00:00Z`
+        );
+
+        const weekday = calendarDate.getUTCDay();
+
+        const fridayDate = new Date(calendarDate);
+
+        if (weekday === 0) {
+          fridayDate.setUTCDate(
+            fridayDate.getUTCDate() - 2
+          );
+        } else if (weekday === 6) {
+          fridayDate.setUTCDate(
+            fridayDate.getUTCDate() - 1
+          );
         }
+
+        const friday = fridayDate
+          .toISOString()
+          .slice(0, 10);
+
+        const weekend =
+          weekday === 0 || weekday === 6;
+
+        const sessionFallback =
+          weekend ? friday : yesterday;
+
+        const queryStart =
+          sessionFallback < yesterday
+            ? sessionFallback
+            : yesterday;
+
+        const creds = loadAlpacaCredentials();
+
+        const tasks = [];
+        const providers = [];
+
+        if (newsSources?.useYahooRss !== false) {
+          providers.push('Yahoo Finance');
+          tasks.push(yahooNews());
+        }
+
+        if (
+          newsSources?.useAlpaca !== false &&
+          creds?.apiKey &&
+          creds?.apiSecret
+        ) {
+
+          providers.push('Alpaca');
+          tasks.push(
+            alpacaNews(creds, queryStart)
+          );
+        }
+
+        if (
+          newsSources?.useFinnhub !== false &&
+          finnhubApiKey
+        ) {
+
+          providers.push('Finnhub');
+          tasks.push(
+            finnhubNews(
+              finnhubApiKey,
+              queryStart,
+              today
+            )
+          );
+        }
+
+        const results = await Promise.allSettled(
+          tasks
+        );
+
+        if (cancelled) return;
+
+        let items = [];
+        const errors = [];
+
+        results.forEach((result, i) => {
+
+          if (result.status === 'fulfilled') {
+
+            items.push(...result.value);
+
+          } else {
+
+            const detail = result.reason?.message || '';
+
+            errors.push(
+              providers[i] + ': ' +
+              (/^HTTP \d+$/.test(detail)
+                ? detail
+                : 'Error de conexion')
+            );
+
+          }
+        });
+
+        // FILTRAR FECHAS Y RELEVANCIA
+
+        const seen = new Set();
+
+        items = items
+          .filter(n => {
+
+            if (
+              !n.headline ||
+              !Number.isFinite(n.timestamp) ||
+              n.timestamp > Date.now()
+            ) return false;
+
+            const day = dateET(n.timestamp);
+
+            return (
+              (day === today ||
+               day === yesterday ||
+               (weekend && day === sessionFallback)) &&
+              relevant(n)
+            );
+
+          })
+          .sort(
+            (a, b) => b.timestamp - a.timestamp
+          )
+          .filter(n => {
+
+            const key = n.headline
+              .trim()
+              .toLowerCase()
+              .replace(/\s+/g, ' ');
+
+            if (seen.has(key)) return false;
+
+            seen.add(key);
+
+            return true;
+
+          })
+          .map(n => ({
+            ...n,
+            time: formatTime(n.timestamp)
+          }));
+
+        // CONSERVAR NOTICIAS RELEVANTES DE TODAS
+        // LAS FUENTES Y FECHAS PERMITIDAS
+
+        items = items
+          .filter(n => {
+
+            const day = dateET(n.timestamp);
+
+            return (
+              day === today ||
+              day === yesterday ||
+              (weekend && day === sessionFallback)
+            );
+
+          })
+          .map(n => ({
+            ...n,
+            source:
+              dateET(n.timestamp) === sessionFallback &&
+              sessionFallback < yesterday
+                ? `${n.source} | Ultima sesion`
+                : n.source
+          }))
+          .sort((a, b) =>
+            b.timestamp - a.timestamp
+          );
+
+        setActiveNews(items);
+
+        const displayedIds = new Set(
+          items.map(n => n.id)
+        );
+
+        const report = [
+          'Alpaca',
+          'Yahoo Finance',
+          'Finnhub'
+        ].map(name => {
+
+          const index = providers.indexOf(name);
+
+          if (index < 0) {
+            return `${name}: No consultado`;
+          }
+
+          const result = results[index];
+
+          if (result.status === 'rejected') {
+
+            const message =
+              result.reason?.message || '';
+
+            return `${name}: ERROR - ${
+              /^HTTP \d+$/.test(message)
+                ? message
+                : (
+  result.reason?.name === 'ReferenceError'
+    ? 'Error de variable JavaScript'
+    : result.reason?.name === 'TimeoutError'
+      ? 'Tiempo de espera agotado'
+      : result.reason?.name === 'TypeError'
+        ? 'Error de red o CORS'
+        : 'Respuesta inesperada'
+)
+            }`;
+          }
+
+          const received = result.value;
+
+          const validDates = received.filter(n => {
+
+            if (!Number.isFinite(n.timestamp)) {
+              return false;
+            }
+
+            if (n.timestamp > Date.now()) {
+              return false;
+            }
+
+            const day = dateET(n.timestamp);
+
+            return day === today ||
+                   day === yesterday ||
+                   (weekend && day === sessionFallback);
+
+          });
+
+          const relevantCount =
+            validDates.filter(relevant).length;
+
+          const displayedCount =
+            received.filter(n =>
+              displayedIds.has(n.id)
+            ).length;
+
+          return `${name}: ${received.length} recibidas | ${validDates.length} fecha valida | ${relevantCount} relevantes | ${displayedCount} mostradas`;
+
+        });
+
+        setNewsProviderReport({
+          ticker,
+          lines: report
+        });
+
+        if (items.length > 0) {
+
+          setNewsQueryStatus('');
+
+        } else if (errors.length > 0) {
+
+          setNewsQueryStatus(
+            errors.join(' | ')
+          );
+
+        } else if (tasks.length === 0) {
+
+          setNewsQueryStatus(
+            'No hay fuentes de noticias conectadas.'
+          );
+
+        } else {
+
+          setNewsQueryStatus(
+            `Sin catalizadores relevantes para ${ticker} hoy ni ayer.`
+          );
+
+        }
+
       } catch {
-        if (!cancelled) setActiveNews([]);
+
+        if (!cancelled) {
+
+          setActiveNews([]);
+
+          setNewsQueryStatus(
+            'Error consultando noticias.'
+          );
+
+        }
+
       } finally {
-        if (!cancelled) setIsLoadingNews(false);
+
+        if (!cancelled) {
+
+          setIsLoadingNews(false);
+
+          timer = setTimeout(refresh, 60000);
+
+        }
       }
     }
 
-    loadSelectedCardNews();
+    setActiveNews([]);
+    setNewsQueryStatus('');
+
+    refresh();
+
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [activeNewsTicker, isAlpacaConnected, finnhubApiKey, newsSources]);
+
+  }, [
+    activeNewsTicker,
+    isAlpacaConnected,
+    finnhubApiKey,
+    newsSources
+  ]);
 
   const [realChartCandles, setRealChartCandles] = useState([]);
 
@@ -1336,7 +3088,20 @@ export default function App() {
 
                 {openL01 && (
                   <div className="mt-2.5">
-                    {isLoadingNews && activeNews.length === 0 ? (
+                    {newsProviderReport?.ticker === activeNewsTicker && (
+  <div className={`mb-2 p-2 rounded-lg border text-[10px] ${dividerCls} ${mutedText}`}>
+    <div className="font-bold mb-1">
+      Diagnostico de proveedores
+    </div>
+    {newsProviderReport.lines.map(line => (
+      <div key={line} className="mb-1">
+        {line}
+      </div>
+    ))}
+  </div>
+)}
+
+{isLoadingNews && activeNews.length === 0 ? (
                       <div
                         className={`rounded-lg border border-dashed py-4 px-2 text-center text-[11.5px] ${dividerCls} ${mutedText}`}
                       >
@@ -1346,82 +3111,80 @@ export default function App() {
                       <div
                         className={`rounded-lg border border-dashed py-4 px-2 text-center text-[11.5px] ${dividerCls} ${mutedText}`}
                       >
-                        Sin noticias recientes para {activeNewsTicker}.
+                        {newsQueryStatus || "Sin catalizadores relevantes."}
                       </div>
                     ) : (
                       <div className="space-y-2.5 max-h-60 overflow-y-auto pr-0.5">
-                        {activeNews.map((item) => (
-                          <div
-                            key={item.id}
-                            className="flex items-stretch gap-2 group"
-                          >
-                            <div
-                              className={`w-1 rounded-full shrink-0 ${
-                                item.barColor === 'green'
-                                  ? 'bg-[#16A34A]'
-                                  : item.barColor === 'red'
-                                  ? 'bg-[#DC2626]'
-                                  : 'bg-[#EAB308]'
-                              }`}
-                            />
-                            <div className="flex-1 min-w-0 flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5 mb-0.5">
-                                  <span className="font-extrabold text-xs">
-                                    {item.ticker}
-                                  </span>
-                                  {item.source && (
-                                    <span
-                                      className={`text-[9.5px] font-semibold px-1.5 py-0.2 rounded ${
-                                        isDark
-                                          ? 'bg-slate-800 text-slate-300'
-                                          : 'bg-slate-100 text-slate-600'
-                                      }`}
-                                    >
-                                      {item.source}
-                                    </span>
-                                  )}
-                                </div>
-                                <p
-                                  className={`text-[11.5px] leading-snug ${
-                                    isDark ? 'text-slate-300' : 'text-[#1E293B]'
-                                  }`}
-                                >
-                                  {item.headline}
-                                </p>
-                              </div>
-                              <div className="shrink-0 flex flex-col items-end gap-1">
-                                <div className="flex items-center gap-1">
-                                  <span className={`text-[11px] font-medium tabular-nums ${mutedText}`}>
-                                    {item.time}
-                                  </span>
-                                  {item.url && (
-                                    <a
-                                      href={item.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      title="Abrir noticia completa"
-                                      className={`${mutedText} hover:text-[#1D63ED]`}
-                                    >
-                                      <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                  )}
-                                </div>
-                                <span
-                                  className={`text-[10.5px] font-bold px-2 py-0.5 rounded-full leading-none ${
-                                    item.bias === 'Alcista'
-                                      ? 'bg-[#16A34A] text-white'
-                                      : item.bias === 'Bajista'
-                                      ? 'bg-[#DC2626] text-white'
-                                      : 'bg-[#FACC15] text-[#0F172A]'
-                                  }`}
-                                >
-                                  {item.bias}
+                        {activeNews.map((item) => {
+                          const impact = classifyTraderNowNews(item);
+
+                          return (
+                            <article
+                              key={item.id}
+                              className={`group py-2.5 border-b last:border-b-0 ${dividerCls}`}
+                            >
+
+                              {/* SIMBOLO Y FUENTE */}
+
+                              <div className="flex items-center gap-2 mb-1">
+
+                                <span className="text-[11px] font-extrabold shrink-0">
+                                  {item.ticker}
                                 </span>
+
+                                <span className={`text-[10px] font-medium truncate ${mutedText}`}>
+                                  {String(item.source || '').split(' | ')[0]}
+                                </span>
+
+                                {item.url && (
+                                  <a
+                                    href={item.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    title="Abrir noticia completa"
+                                    className={`ml-auto shrink-0 ${mutedText} hover:text-[#1D63ED]`}
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+
                               </div>
-                            </div>
-                          </div>
-                        ))}
+
+                              {/* TITULAR COMPLETO */}
+
+                              <p className={`text-[12px] font-medium leading-relaxed break-words ${
+                                isDark
+                                  ? 'text-slate-200'
+                                  : 'text-[#1E293B]'
+                              }`}>
+                                {item.headline}
+                              </p>
+
+                              {/* FECHA E IMPACTO */}
+
+                              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+
+                                <span className={`text-[10px] tabular-nums whitespace-nowrap ${mutedText}`}>
+                                  {item.time} ET
+                                </span>
+
+                                <span
+                                  style={{ color: impact.color }}
+                                  className="text-[10px] font-semibold whitespace-nowrap"
+                                  title="Impacto estimado mediante analisis del titular y resumen"
+                                >
+                                  {impact.icon}{' '}
+                                  {impact.direction}
+                                  {impact.intensity
+                                    ? ` \u00B7 ${impact.intensity}`
+                                    : ''}
+                                </span>
+
+                              </div>
+
+                            </article>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1630,96 +3393,67 @@ export default function App() {
             </section>
 
             {/* M02: Sentimiento del mercado */}
-            <section className={`rounded-xl border p-3 ${cardCls}`}>
-              <button
-                type="button"
-                onClick={() => setOpenM02((v) => !v)}
-                className="w-full flex items-center justify-between text-left cursor-pointer"
-              >
-                <span className="text-[14px] font-extrabold flex items-center gap-2">
-                  <BarChart2 className="w-4 h-4" />
-                  Sentimiento del mercado
-                </span>
-                {openM02 ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-              </button>
+            <LiveMarketSentiment
+    isDark={isDark}
+    cardCls={cardCls}
+    mutedText={mutedText}
+    dataFeed={dataFeed}
+    isAlpacaConnected={isAlpacaConnected}
+/>
 
-              {openM02 && (
-                <div className="mt-2">
-                  <div className="flex flex-row items-center gap-3">
-                <div
-                  className={`grid grid-cols-3 divide-x rounded-lg border px-2 py-1.5 text-center shrink-0 w-[235px] tabular-nums ${
-                    isDark
-                      ? 'bg-slate-900/60 border-slate-800 divide-slate-800'
-                      : 'bg-[#F8FAFC] border-[#D8E0EA] divide-[#D8E0EA]'
-                  }`}
-                >
-                  <div className="px-1">
-                    <div className={`text-[11px] font-medium ${mutedText}`}>Subiendo</div>
-                    <div className="text-lg font-extrabold text-[#16A34A] leading-tight">
-                      {MARKET_SENTIMENT.advancing}
-                    </div>
-                  </div>
-                  <div className="px-1">
-                    <div className={`text-[11px] font-medium ${mutedText}`}>Bajando</div>
-                    <div className="text-lg font-extrabold text-[#DC2626] leading-tight">
-                      {MARKET_SENTIMENT.declining}
-                    </div>
-                  </div>
-                  <div className="px-1">
-                    <div className={`text-[11px] font-medium ${mutedText}`}>Sin cambio</div>
-                    <div
-                      className={`text-lg font-extrabold leading-tight ${
-                        isDark ? 'text-slate-300' : 'text-[#64748B]'
-                      }`}
+<section className={`rounded-xl border p-3 ${cardCls}`}>
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setOpenM02((v) => !v)}
+                    className="flex items-center gap-2 text-left cursor-pointer"
+                  >
+                    <Calendar className="w-4 h-4 shrink-0" />
+                    <span className="text-[14px] font-extrabold">Calendario económico</span>
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <span className={`text-[11.5px] font-medium ${mutedText}`}>
+                      Hoy · Actualizado {marketContextUpdatedAt}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setOpenM02((v) => !v)}
+                      className="cursor-pointer"
                     >
-                      {MARKET_SENTIMENT.unchanged}
-                    </div>
+                      {openM02 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                    </button>
                   </div>
                 </div>
 
-                <div className="flex-1 flex flex-col justify-center gap-2">
-                  <div className="h-6 w-full rounded-md overflow-hidden flex text-[11px] font-bold text-white tabular-nums">
-                    <div
-                      style={{ width: `${MARKET_SENTIMENT.advancingPct}%` }}
-                      className="bg-[#168A1E] flex items-center justify-center"
-                    >
-                      {MARKET_SENTIMENT.advancingPct.toFixed(1)}%
-                    </div>
-                    <div
-                      style={{ width: `${MARKET_SENTIMENT.decliningPct}%` }}
-                      className="bg-[#DC2626] flex items-center justify-center"
-                    >
-                      {MARKET_SENTIMENT.decliningPct.toFixed(1)}%
-                    </div>
-                    <div
-                      style={{ width: `${MARKET_SENTIMENT.unchangedPct}%` }}
-                      className="bg-[#7F8C9B] flex items-center justify-center text-[9px] min-w-[26px]"
-                    >
-                      {MARKET_SENTIMENT.unchangedPct.toFixed(1)}%
-                    </div>
+                {openM02 && (
+                  <div className="mt-2.5">
+                    {todayHighImpactEvents.length === 0 ? (
+                      <div className="flex items-center gap-2.5 text-[12.5px] font-medium">
+                        <span className="w-5 h-5 rounded-full bg-[#16A34A] text-white flex items-center justify-center shrink-0">
+                          <Check className="w-3.5 h-3.5 stroke-[3]" />
+                        </span>
+                        <span>No hay eventos económicos de alto impacto programados para hoy.</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {todayHighImpactEvents.map((ev, i) => (
+                          <div key={`${ev.event}-${i}`} className="flex items-center justify-between text-[12px]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="w-2 h-2 rounded-full bg-[#DC2626] shrink-0" />
+                              <span className="font-bold tabular-nums shrink-0">{ev.timeEt} ET</span>
+                              <span className="font-semibold truncate">{ev.event}</span>
+                            </div>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#DC2626] text-white shrink-0">
+                              {ev.impact}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold">
-                        VIX: <b>{MARKET_SENTIMENT.vixValue.toFixed(2)}</b>
-                      </span>
-                      <span className="font-bold text-[#16A34A]">
-                        {fmtPct(MARKET_SENTIMENT.vixChangePct)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-semibold">Sentimiento:</span>
-                      <span className="px-2.5 py-0.5 rounded-full bg-[#16A34A] text-white font-bold text-[11px]">
-                        {MARKET_SENTIMENT.bias}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-                </div>
-              )}
-            </section>
+                )}
+              </section>
 
             {/* M04: Señales */}
             <section className={`rounded-xl border p-3 ${cardCls}`}>
@@ -2042,122 +3776,167 @@ export default function App() {
             <aside className="min-w-0 h-full flex flex-col gap-2.5 overflow-y-auto pl-0.5">
               <div className="bg-[#0D1E32] text-white rounded-xl px-3.5 py-2.5 flex items-center justify-between shadow-xs shrink-0">
                 <div className="flex items-center gap-2.5">
-                  <Globe className="w-6 h-6 text-slate-200 shrink-0" />
+                  <Globe className="w-5 h-5 text-slate-300 shrink-0" />
                   <div>
-                    <h1 className="text-[13px] font-extrabold tracking-wide leading-tight">
+                    <div className="text-[12.5px] font-extrabold tracking-wide leading-tight">
                       INFORMACIÓN GENERAL DEL MERCADO
-                    </h1>
-                    <p className="text-[11px] text-slate-300 leading-tight mt-0.5">
+                    </div>
+                    <div className="text-[11px] text-slate-300">
                       Contexto, economía y perspectivas
-                    </p>
+                    </div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowRight(false)}
-                  title="Ocultar panel derecho"
-                  className="p-1 rounded hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={refreshMarketContext}
+                    disabled={isRefreshingContext}
+                    title="Actualizar calendario y perspectivas"
+                    className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${isRefreshingContext ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowRight(false)}
+                    title="Ocultar panel derecho"
+                    className="p-1 rounded hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
-              {/* R01: Calendario económico semanal */}
+              {/* Calendario económico semanal */}
               <section className={`rounded-xl border p-3 ${cardCls}`}>
-                <button
-                  type="button"
-                  onClick={() => setOpenR01((v) => !v)}
-                  className="w-full flex items-center justify-between text-left cursor-pointer"
-                >
-                  <span className="text-[13px] font-bold flex items-center gap-2">
-                    <CalendarCog className="w-4 h-4 shrink-0" />
-                    Calendario económico semanal
-                  </span>
-                  {openR01 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-                </button>
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setOpenR01((v) => !v)}
+                    className="flex items-center gap-2 text-left cursor-pointer"
+                  >
+                    <Calendar className="w-4 h-4 shrink-0" />
+                    <span className="text-[13px] font-bold">Calendario económico semanal</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOpenR01((v) => !v)}
+                    className="cursor-pointer"
+                  >
+                    {openR01 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                  </button>
+                </div>
 
                 {openR01 && (
-                  <div className="mt-2.5 overflow-x-auto">
-                    <table className="w-full text-[11.5px]">
-                      <thead>
-                        <tr className={`border-b ${dividerCls}`}>
-                          <th className="pb-1.5 text-left font-bold">Fecha</th>
-                          <th className="pb-1.5 text-left font-bold">Evento</th>
-                          <th className="pb-1.5 text-right font-bold">Impacto</th>
-                        </tr>
-                      </thead>
-                      <tbody className={`divide-y ${dividerCls}`}>
-                        {WEEKLY_CALENDAR.map((ev) => (
-                          <tr key={ev.id}>
-                            <td className="py-2 pr-2 whitespace-nowrap font-medium">{ev.date}</td>
-                            <td className="py-2 pr-2 leading-snug">{ev.event}</td>
-                            <td className="py-2 text-right">
-                              <span
-                                className={`inline-block px-2.5 py-0.5 rounded-full text-[10.5px] font-bold ${
-                                  ev.impact === 'Alto'
-                                    ? 'bg-[#EF4444] text-white'
-                                    : 'bg-[#FACC15] text-[#0F172A]'
-                                }`}
-                              >
-                                {ev.impact}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                  <div className="mt-2.5">
+                    <div className={`grid grid-cols-[68px_1fr_54px] text-[11px] font-bold pb-1.5 border-b ${dividerCls}`}>
+                      <span>Fecha</span>
+                      <span>Evento</span>
+                      <span className="text-right">Impacto</span>
+                    </div>
+                    <div className={`divide-y max-h-60 overflow-y-auto pr-0.5 ${dividerCls}`}>
+                      {weeklyCalendar.map((item, idx) => (
+                        <div
+                          key={`${item.date}-${item.event}-${idx}`}
+                          className="grid grid-cols-[68px_1fr_54px] items-center py-2 text-[11.5px] gap-1"
+                        >
+                          <span className="font-bold whitespace-nowrap">{item.date}</span>
+                          <span className={`leading-snug ${isDark ? 'text-slate-300' : 'text-[#1E293B]'}`}>
+                            {item.event}
+                          </span>
+                          <div className="flex justify-end">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold leading-none ${
+                                item.impact === 'Alto'
+                                  ? 'bg-[#EF4444] text-white'
+                                  : item.impact === 'Medio'
+                                  ? 'bg-[#FACC15] text-[#0F172A]'
+                                  : isDark
+                                  ? 'bg-slate-800 text-slate-300'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {item.impact}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </section>
 
-              {/* R02: Perspectivas institucionales */}
+              {/* Perspectivas institucionales */}
               <section className={`rounded-xl border p-3 ${cardCls}`}>
-                <button
-                  type="button"
-                  onClick={() => setOpenR02((v) => !v)}
-                  className="w-full flex items-center justify-between text-left cursor-pointer"
-                >
-                  <span className="text-[13px] font-bold flex items-center gap-2">
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setOpenR02((v) => !v)}
+                    className="flex items-center gap-2 text-left cursor-pointer"
+                  >
                     <Landmark className="w-4 h-4 shrink-0" />
-                    Perspectivas institucionales
-                  </span>
-                  {openR02 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-                </button>
+                    <span className="text-[13px] font-bold">Perspectivas institucionales</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOpenR02((v) => !v)}
+                    className="cursor-pointer"
+                  >
+                    {openR02 ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                  </button>
+                </div>
 
                 {openR02 && (
-                  <div className={`mt-2.5 divide-y ${dividerCls}`}>
-                    {INSTITUTIONAL_PERSPECTIVES.map((inst) => (
-                      <div key={inst.id} className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5">
+                  <div className={`mt-2.5 divide-y max-h-80 overflow-y-auto pr-0.5 ${dividerCls}`}>
+                    {institutionalStatus && (
+  <div className={`py-3 text-center text-[11px] ${mutedText}`}>
+    {institutionalStatus}
+  </div>
+)}
+{institutionalNotes.map((inst, idx) => (
+                      <div key={`${inst.code}-${idx}`} className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5">
                         <div
-                          className={`w-9 h-9 rounded-lg flex items-center justify-center font-extrabold text-xs shrink-0 mt-0.5 ${inst.bgClass}`}
+                          style={{ backgroundColor: inst.badgeBg || '#1D63ED' }}
+                          className="w-9 h-9 rounded-lg text-white font-extrabold text-xs flex items-center justify-center shrink-0 mt-0.5"
                         >
                           {inst.code}
                         </div>
                         <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-1.5 mb-0.5">
-                            <div className="truncate text-xs">
-                              <span className="font-extrabold">{inst.name}</span>{' '}
-                              <span className={`text-[11px] ${mutedText}`}>({inst.time})</span>
+                          <div className="flex items-center justify-between gap-1 mb-0.5">
+                            <div className="truncate">
+                              <span className="font-extrabold text-xs">{inst.name}</span>{' '}
+                              <span className={`text-[10.5px] ${mutedText}`}>({inst.time})</span>
                             </div>
                             <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold leading-none shrink-0 ${
                                 inst.bias === 'Alcista'
                                   ? 'bg-[#16A34A] text-white'
+                                  : inst.bias === 'Bajista'
+                                  ? 'bg-[#DC2626] text-white'
                                   : isDark
-                                  ? 'bg-slate-700 text-slate-200'
-                                  : 'bg-[#CBD5E1] text-[#1E293B]'
+                                  ? 'bg-slate-800 text-slate-300'
+                                  : 'bg-slate-200 text-slate-700'
                               }`}
                             >
                               {inst.bias}
                             </span>
                           </div>
-                          <p
-                            className={`text-[11.5px] leading-snug ${
-                              isDark ? 'text-slate-300' : 'text-[#334155]'
-                            }`}
-                          >
-                            {inst.summary}
-                          </p>
+                          {inst.url ? (
+                            <a
+                              href={inst.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`block text-[11.5px] leading-snug hover:underline ${
+                                isDark ? 'text-slate-300' : 'text-[#475569]'
+                              }`}
+                            >
+                              {inst.summary}
+                            </a>
+                          ) : (
+                            <p className={`text-[11.5px] leading-snug ${isDark ? 'text-slate-300' : 'text-[#475569]'}`}>
+                              {inst.summary}
+                            </p>
+                          )}
                         </div>
                       </div>
                     ))}
